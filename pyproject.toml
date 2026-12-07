@@ -1,14 +1,25 @@
 [build-system]
-requires = ["setuptools>=69.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "hermes-memory-alloydb"
 version = "0.1.0"
-description = "Bitter-Lesson raw event ledger Memory Provider plugin for Hermes Agent backed by AlloyDB Express (PostgreSQL 18)"
+description = "Bitter-Lesson raw event ledger Memory Provider plugin for Hermes Agent backed by Google Cloud AlloyDB Express (PostgreSQL 18)"
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
 requires-python = ">=3.11"
+keywords = ["hermes-agent", "alloydb", "alloydb-express", "postgresql", "memory-provider", "ai-agents"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Database",
+]
 dependencies = [
     "psycopg[binary]>=3.2.0",
     "psycopg-pool>=3.2.0",
@@ -18,10 +29,19 @@ dependencies = [
 gcs = [
     "google-cloud-storage>=2.18.0",
 ]
+cloudrun = [
+    "google-auth>=2.35.0",
+    "PyJWT[crypto]>=2.9.0",
+]
 dev = [
     "pytest>=8.0",
     "pyyaml>=6.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/edemir/hermes-on-alloydb-express"
+Repository = "https://github.com/edemir/hermes-on-alloydb-express"
+Issues = "https://github.com/edemir/hermes-on-alloydb-express/issues"
 
 [project.entry-points."hermes_agent.memory_providers"]
 alloydb = "hermes_memory_alloydb:register"
@@ -33,4 +53,4 @@ hermes-alloydb-bootstrap = "hermes_memory_alloydb.bootstrap_home:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-hermes_memory_alloydb = ["skills/**/*.md"]
+hermes_memory_alloydb = ["skills/**/*.md", "sql/*.sql"]

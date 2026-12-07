@@ -1,0 +1,65 @@
+name: Release to PyPI (OIDC Trusted Publishing)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run test suite
+        run: python3 -m unittest discover -s tests -v
+      - name: Build sdist and wheel
+        run: |
+          python3 -m pip install --upgrade build twine
+          python3 -m build
+          twine check dist/*
+      - name: Verify bundled package data inside wheel
+        run: |
+          python3 -c '
+          import glob, zipfile
+          wheels = glob.glob("dist/*.whl")
+          assert len(wheels) == 1, wheels
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = set(zf.namelist())
+          for req in (
+              "hermes_memory_alloydb/sql/001_schema.sql",
+              "hermes_memory_alloydb/sql/002_optional_scann_and_bm25.sql",
+              "hermes_memory_alloydb/skills/maintenance/SKILL.md",
+          ):
+              assert req in names, f"Missing {req} in wheel: {sorted(names)}"
+          ep = [n for n in names if n.endswith("entry_points.txt")]
+          assert ep, "Missing entry_points.txt in wheel"
+          print("Wheel contents verified:", wheels[0])
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+
+  publish-pypi:
+    name: Publish distribution to PyPI
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/hermes-memory-alloydb
+    permissions:
+      id-token: write # Required for PyPI OIDC Trusted Publishing & PEP 740 attestations
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1

@@ -44,13 +44,13 @@ flowchart LR
 
 ```text
 .
-├── pyproject.toml                       # Packaged Hermes plugin (`hermes_agent.memory_providers` entry point)
+├── pyproject.toml                       # Packaged Hermes plugin (`hermes_agent.memory_providers` entry point + bundled SQL/skills)
 ├── plugin.yaml                          # Directory plugin manifest
-├── sql/
-│   ├── 001_schema.sql                   # Single-owner PG 18 ledger, checkpoints, L0 mirror, text files, media registry
-│   └── 002_optional_scann_and_bm25.sql  # Cardinality-gated (>= 2,000 rows) BM25, RUM, and ScaNN SQ8 indexes
 ├── src/hermes_memory_alloydb/
 │   ├── __init__.py                      # `register(ctx)` entry point + bundled `ledger-query` skill
+│   ├── sql/
+│   │   ├── 001_schema.sql               # Single-owner PG 18 ledger, checkpoints, L0 mirror, text files, media registry
+│   │   └── 002_optional_scann_and_bm25.sql  # Cardinality-gated (>= 2,000 rows) BM25, RUM, and ScaNN SQ8 indexes
 │   ├── config.py                        # Config resolver (zero-GCS & scale-to-zero defaults)
 │   ├── config_schema.py                 # Hermes Desktop / Dashboard config panel schema
 │   ├── db.py                            # Scale-to-zero-safe psycopg3 pool (`min=0`)
@@ -70,7 +70,7 @@ flowchart LR
 │   └── terraform.tfvars.example         # Starter variables file
 ├── deploy/
 │   ├── docker/
-│   │   ├── Dockerfile                   # Hermes Agent + plugin + PyJWT[crypto] baked in (zero GCS FUSE)
+│   │   ├── Dockerfile                   # Hermes Agent + plugin + `[cloudrun]` extra baked in (zero GCS FUSE)
 │   │   └── entrypoint.sh                # Boot hydrate (files + state.db UI cache) + loopback Hermes + IAP SSO proxy
 │   ├── gcp/
 │   │   └── provision_alloydb_express.sh # Optional bash alternative for AlloyDB Express + PSC + DNS + SAs
@@ -94,11 +94,12 @@ flowchart LR
 # Run the test suite (pure Python stdlib unittest)
 python3 -m unittest discover -s tests -v
 
-# Install as a packaged Hermes memory provider (zero-GCS default)
-pip install -e .
+# Install as a self-contained Hermes memory provider (only psycopg3 + psycopg-pool; zero-GCS default)
+pip install .
 
-# Optional: enable >64 KB GCS media offload SDK
-pip install -e ".[gcs]"
+# Optional extras:
+pip install ".[gcs]"       # >64 KB GCS media offload SDK
+pip install ".[cloudrun]"  # Vertex AI ADC + IAP ES256 JWT verification proxy
 ```
 
 Configure Hermes to use the provider:

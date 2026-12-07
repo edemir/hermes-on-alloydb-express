@@ -16,7 +16,11 @@ from hermes_memory_alloydb.ledger import AlloyDBLedger
 
 class TestSQLAndDeployInvariants(unittest.TestCase):
     def test_base_schema_is_single_owner_and_cardinality_restrained(self) -> None:
-        ddl = (REPO_ROOT / "sql" / "001_schema.sql").read_text(encoding="utf-8")
+        from hermes_memory_alloydb.bootstrap_home import find_sql_dir
+
+        sql_dir = find_sql_dir()
+        self.assertEqual(sql_dir, REPO_ROOT / "src" / "hermes_memory_alloydb" / "sql")
+        ddl = (sql_dir / "001_schema.sql").read_text(encoding="utf-8")
         ddl_no_comments = "\n".join(
             line.split("--", 1)[0] for line in ddl.splitlines()
         )
@@ -43,7 +47,7 @@ class TestSQLAndDeployInvariants(unittest.TestCase):
         self.assertNotRegex(ddl_no_comments, r"(?i)\bBYTEA\b")
 
     def test_accelerator_sql_is_cardinality_gated_and_safe(self) -> None:
-        acc = (REPO_ROOT / "sql" / "002_optional_scann_and_bm25.sql").read_text(encoding="utf-8")
+        acc = (REPO_ROOT / "src" / "hermes_memory_alloydb" / "sql" / "002_optional_scann_and_bm25.sql").read_text(encoding="utf-8")
         self.assertIn(">= 2000", acc)
         self.assertIn("quantizer = ''sq8''", acc)
         self.assertIn("USING bm25 (content)", acc)
