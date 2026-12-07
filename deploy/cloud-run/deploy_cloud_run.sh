@@ -122,6 +122,12 @@ gcloud run services replace "${TMP_DIR}/service.yaml" \
   --region="${REGION}" \
   --project="${PROJECT_ID}"
 
+gcloud run services update "${SERVICE_NAME}" \
+  --region="${REGION}" \
+  --project="${PROJECT_ID}" \
+  --iap \
+  --quiet >/dev/null
+
 echo "==> 7. Configuring Cloud Run IAP + Invoker IAM bindings..."
 PROJECT_NUMBER="$(gcloud projects describe "${PROJECT_ID}" --format='value(projectNumber)')"
 IAP_SA="service-${PROJECT_NUMBER}@gcp-sa-iap.iam.gserviceaccount.com"
