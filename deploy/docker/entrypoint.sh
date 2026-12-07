@@ -37,8 +37,12 @@ if [[ "${MODE}" == "smoke" ]]; then
 fi
 
 if [[ -n "${HERMES_ALLOYDB_DSN:-${DATABASE_URL:-}}" ]]; then
+  HYDRATE_ARGS=(--hermes-home "${HERMES_HOME}")
+  if [[ "${HERMES_ALLOYDB_APPLY_SCHEMA:-false}" == "true" ]]; then
+    HYDRATE_ARGS+=(--apply-schema)
+  fi
   echo "[entrypoint] Hydrating ${HERMES_HOME} from AlloyDB Express..."
-  hermes-alloydb-bootstrap hydrate --hermes-home "${HERMES_HOME}" || {
+  hermes-alloydb-bootstrap hydrate "${HYDRATE_ARGS[@]}" || {
     echo "[entrypoint] Warning: initial AlloyDB hydration failed; continuing with defaults." >&2
   }
 fi

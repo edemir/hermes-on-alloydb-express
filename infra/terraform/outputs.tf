@@ -3,16 +3,6 @@ output "service_url" {
   value       = google_cloud_run_v2_service.hermes.uri
 }
 
-output "migrate_command" {
-  description = "Run once after initial terraform apply to create PG 18 tables, set CONNECTION LIMIT 120, and grant runtime DML."
-  value       = "gcloud run jobs execute ${google_cloud_run_v2_job.migrate.name} --region=${var.region} --project=${var.project_id} --wait"
-}
-
-output "smoke_command" {
-  description = "Optional live PG 18 integration verification against AlloyDB Express."
-  value       = "gcloud run jobs execute ${google_cloud_run_v2_job.smoke.name} --region=${var.region} --project=${var.project_id} --wait"
-}
-
 output "alloydb_cluster" {
   description = "Dedicated AlloyDB Express cluster resource name."
   value       = data.google_alloydb_cluster.express.name
@@ -25,10 +15,10 @@ output "psc_endpoint_ip" {
 
 output "psc_dns_name" {
   description = "Private Cloud DNS record resolving to the AlloyDB Express PSC endpoint."
-  value       = google_dns_record_set.alloydb_psc_a.name
+  value       = google_dns_record_set.psc_a.name
 }
 
 output "runtime_service_account" {
-  description = "Least-privilege Cloud Run runtime Service Account email."
-  value       = google_service_account.runtime.email
+  description = "Cloud Run runtime Service Account email."
+  value       = google_service_account.hermes.email
 }

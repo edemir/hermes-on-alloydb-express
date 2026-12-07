@@ -132,16 +132,15 @@ gcloud builds submit . --project="${PROJECT_ID}" --region="${REGION}" \
   --config=deploy/cloud-run/cloudbuild.yaml \
   --substitutions="_IMAGE_TAG=${REGION}-docker.pkg.dev/${PROJECT_ID}/hermes-images/hermes-alloydb:latest"
 
-# 2. Review plan & apply pure-HCL Terraform blueprint (zero local-exec hooks)
+# 2. Review plan & apply pure-HCL Terraform blueprint (12 resources, zero local-exec)
 cd infra/terraform
 cp terraform.tfvars.example terraform.tfvars   # set project_id, owner_email, image_digest
 terraform init
 terraform plan
 terraform apply
 
-# 3. Run one-time VPC schema migration (+ optional live smoke test)
-$(terraform output -raw migrate_command)
-$(terraform output -raw smoke_command)
+# Open the printed service_url — schema applies automatically on first boot!
+terraform output -raw service_url
 ```
 
 *(Prefer pure `gcloud` bash scripts without Terraform? [provision_alloydb_express.sh](deploy/gcp/provision_alloydb_express.sh) + [deploy_cloud_run.sh](deploy/cloud-run/deploy_cloud_run.sh) are also included.)*
