@@ -2,6 +2,8 @@
 
 A **Bitter-Lesson raw event ledger** Memory Provider plugin for [Nous Research's Hermes Agent](https://github.com/NousResearch/hermes-agent) backed by **Google Cloud AlloyDB Express (PostgreSQL 18)**—paired with a **zero-GCS-FUSE Cloud Run Gen2** deployment blueprint featuring **true Google Cloud IAP Single Sign-On** and **Gemini 4 Neon on Vertex AI**.
 
+> **Step-by-Step Codelab:** Follow [docs/codelab.md](docs/codelab.md) (*How to Deploy Hermes Agent on Cloud Run with AlloyDB Express*) for an end-to-end walkthrough from Cloud Shell setup to verifying cold-restart durability.
+
 ---
 
 ## Why This Exists
@@ -81,6 +83,8 @@ flowchart LR
 │       ├── job-smoke.yaml               # VPC Cloud Run Job (runtime SA: live PG 18 integration verification)
 │       ├── config.example.yaml          # Gemini 4 Neon (Vertex AI) + loopback webapp + `provider: alloydb`
 │       └── deploy_cloud_run.sh          # Optional bash alternative for Cloud Run deploy + IAP bindings
+├── docs/
+│   └── codelab.md                       # Step-by-step Google Codelab (claat Markdown)
 └── tests/                               # Unit, IAP proxy, & static guardrail tests
 ```
 
