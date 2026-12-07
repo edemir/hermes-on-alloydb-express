@@ -37,7 +37,7 @@ def _spawn_thread(target: Callable[[], None], *, name: str) -> threading.Thread:
 
 SYSTEM_PROMPT_GUIDANCE = """\
 [AlloyDB Express Raw Event Ledger Active]
-All past conversation turns, tool calls, and pre-compaction checkpoints are durably stored in PostgreSQL 18 (RLS-scoped to this profile).
+All past conversation turns, tool calls, and pre-compaction checkpoints are durably stored in your dedicated PostgreSQL 18 AlloyDB Express ledger.
 When recalling prior discussions, decisions, tool outputs, or preferences not present in MEMORY.md/USER.md, query your raw ledger directly:
 1. `alloydb_list_sessions` — browse past sessions by date, platform, or title.
 2. `alloydb_search_events` — hybrid BM25 + full-text + fuzzy search across all past turns and tool outputs.
@@ -113,13 +113,8 @@ class AlloyDBMemoryProvider(_HermesBase):
         self._user_name = kwargs.get("user_name")
         self._gateway_session_key = kwargs.get("gateway_session_key")
 
-        profile_name = kwargs.get("agent_identity") or (
-            self._hermes_home.name if self._hermes_home and self._hermes_home.name != ".hermes" else "default"
-        )
-
         self._config = AlloyDBConfig.resolve(
             hermes_home=self._hermes_home,
-            profile_name=str(profile_name),
             secret_lookup=self._secret_lookup,
         )
         if self._config is None:
@@ -355,11 +350,6 @@ class AlloyDBMemoryProvider(_HermesBase):
                 "env_var": "HERMES_ALLOYDB_DSN",
             },
             {
-                "key": "tenant_profile",
-                "description": "RLS tenant/profile namespace in AlloyDB (defaults to Hermes profile name)",
-                "default": "default",
-            },
-            {
                 "key": "gcs_bucket",
                 "description": "Optional GCS bucket for >64 KB media offload (leave blank for zero-GCS mode)",
                 "default": "",
@@ -452,7 +442,7 @@ class AlloyDBMemoryProvider(_HermesBase):
             {
                 "name": "alloydb_sql_query",
                 "description": (
-                    "Run a strictly READ-ONLY PostgreSQL 18 SQL query (SELECT / WITH) over your RLS-scoped "
+                    "Run a strictly READ-ONLY PostgreSQL 18 SQL query (SELECT / WITH) over your dedicated "
                     "Hermes event ledger tables: `hermes_sessions`, `hermes_events`, `hermes_checkpoints`, "
                     "`hermes_memory_entries`, `hermes_agent_files`, `hermes_media_objects`. Use for joins, "
                     "timelines, aggregations, JSONB tool_calls inspection, or recursive parent_session_id lineage."

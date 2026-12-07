@@ -32,12 +32,6 @@ try:
                 placeholder="postgresql://<iam_role>@127.0.0.1:5432/postgres?connect_timeout=35",
             ),
             ProviderField(
-                key="tenant_profile",
-                label="Tenant / Profile RLS Namespace",
-                kind=KIND_STRING,
-                default="default",
-            ),
-            ProviderField(
                 key="gcs_bucket",
                 label="Optional GCS Bucket (>64 KB Media Offload)",
                 kind=KIND_STRING,
@@ -70,7 +64,6 @@ except Exception:  # pragma: no cover - outside Hermes host runtime
         "title": "AlloyDB Express (PostgreSQL 18 Raw Event Ledger)",
         "fields": [
             {"key": "dsn", "secret": True, "env_key": "HERMES_ALLOYDB_DSN", "required": True},
-            {"key": "tenant_profile", "default": "default"},
             {"key": "gcs_bucket", "default": ""},
             {"key": "enable_embeddings", "default": False},
             {"key": "enable_bm25", "default": True},

@@ -96,7 +96,7 @@ def _rows_to_dicts(cur: Any) -> list[dict[str, Any]]:
 
 
 class AlloyDBLedger:
-    """Encapsulates all SQL reads/writes against the AlloyDB Express event ledger."""
+    """Encapsulates all SQL reads/writes against a single-owner AlloyDB Express ledger."""
 
     def __init__(
         self,
@@ -108,16 +108,12 @@ class AlloyDBLedger:
         self._config: AlloyDBConfig = pool.config
         self._media_uploader = media_uploader
 
-    @property
-    def tenant_profile(self) -> str:
-        return self._config.tenant_profile
-
     # ------------------------------------------------------------------
     # Schema Migration
     # ------------------------------------------------------------------
     def apply_sql_file(self, sql_path: Path) -> None:
         sql_text = sql_path.read_text(encoding="utf-8")
-        with self._pool.transaction(self.tenant_profile) as cur:
+        with self._pool.transaction() as cur:
             cur.execute(sql_text)
 
     # ------------------------------------------------------------------
@@ -139,16 +135,16 @@ class AlloyDBLedger:
         metadata: dict[str, Any] | None = None,
     ) -> None:
         label = sanitize_ltree_label(session_id)
-        with self._pool.transaction(self.tenant_profile) as cur:
+        with self._pool.transaction() as cur:
             lineage_expr = label
             if parent_session_id:
                 cur.execute(
                     """
                     SELECT lineage_path::text
                       FROM hermes_sessions
-                     WHERE tenant_profile = %s AND session_id = %s
+                     WHERE session_id = %s
                     """,
-                    (self.tenant_profile, parent_session_id),
+                    (parent_session_id,),
                 )
                 row = cur.fetchone()
                 if row and row[0]:
@@ -157,16 +153,16 @@ class AlloyDBLedger:
             cur.execute(
                 """
                 INSERT INTO hermes_sessions (
-                    session_id, tenant_profile, user_id, user_name, platform,
+                    session_id, user_id, user_name, platform,
                     gateway_session_key, parent_session_id, lineage_path,
                     title, title_source, model, cwd, metadata, last_active_at
                 )
                 VALUES (
-                    %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s,
                     %s, %s, %s::ltree,
                     %s, %s, %s, %s, %s::jsonb, clock_timestamp()
                 )
-                ON CONFLICT (tenant_profile, session_id) DO UPDATE SET
+                ON CONFLICT (session_id) DO UPDATE SET
                     user_id = COALESCE(EXCLUDED.user_id, hermes_sessions.user_id),
                     user_name = COALESCE(EXCLUDED.user_name, hermes_sessions.user_name),
                     title = COALESCE(EXCLUDED.title, hermes_sessions.title),
@@ -177,7 +173,6 @@ class AlloyDBLedger:
                 """,
                 (
                     session_id,
-                    self.tenant_profile,
                     user_id,
                     user_name,
                     platform or "cli",
@@ -227,27 +222,27 @@ class AlloyDBLedger:
             return 0
 
         inserted = 0
-        with self._pool.transaction(self.tenant_profile) as cur:
+        with self._pool.transaction() as cur:
             # Ensure session row exists even if sync_turn fires before explicit session upsert.
             label = sanitize_ltree_label(session_id)
             cur.execute(
                 """
-                INSERT INTO hermes_sessions (session_id, tenant_profile, platform, lineage_path, model)
-                VALUES (%s, %s, %s, %s::ltree, %s)
-                ON CONFLICT (tenant_profile, session_id) DO UPDATE SET
+                INSERT INTO hermes_sessions (session_id, platform, lineage_path, model)
+                VALUES (%s, %s, %s::ltree, %s)
+                ON CONFLICT (session_id) DO UPDATE SET
                     model = COALESCE(EXCLUDED.model, hermes_sessions.model),
                     last_active_at = clock_timestamp()
                 """,
-                (session_id, self.tenant_profile, platform or "cli", label, model),
+                (session_id, platform or "cli", label, model),
             )
 
             cur.execute(
                 """
                 SELECT COALESCE(MAX(seq_no), 0)
                   FROM hermes_events
-                 WHERE tenant_profile = %s AND session_id = %s
+                 WHERE session_id = %s
                 """,
-                (self.tenant_profile, session_id),
+                (session_id,),
             )
             max_seq_row = cur.fetchone()
             current_max_seq = int(max_seq_row[0]) if max_seq_row and max_seq_row[0] is not None else 0
@@ -269,7 +264,6 @@ class AlloyDBLedger:
 
                 text, media_records = extract_text_and_gate_message(
                     msg,
-                    tenant_profile=self.tenant_profile,
                     max_inline_bytes=self._config.max_inline_media_bytes,
                     gcs_bucket=self._config.gcs_bucket,
                     gcs_prefix=self._config.gcs_prefix,
@@ -299,20 +293,19 @@ class AlloyDBLedger:
                 cur.execute(
                     """
                     INSERT INTO hermes_events (
-                        tenant_profile, session_id, seq_no, turn_number, role,
+                        session_id, seq_no, turn_number, role,
                         author_id, author_name, author_is_bot,
                         tool_name, tool_call_id, content, tool_calls, metadata, content_sha256
                     )
                     VALUES (
-                        %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s,
                         %s, %s, %s,
                         %s, %s, %s, %s::jsonb, %s::jsonb, %s
                     )
-                    ON CONFLICT (tenant_profile, session_id, seq_no) DO NOTHING
+                    ON CONFLICT (session_id, seq_no) DO NOTHING
                     RETURNING event_id
                     """,
                     (
-                        self.tenant_profile,
                         session_id,
                         seq_no,
                         turn_number,
@@ -340,12 +333,12 @@ class AlloyDBLedger:
                     UPDATE hermes_sessions
                        SET message_count = (
                                SELECT COUNT(*) FROM hermes_events
-                                WHERE tenant_profile = %s AND session_id = %s
+                                WHERE session_id = %s
                            ),
                            last_active_at = clock_timestamp()
-                     WHERE tenant_profile = %s AND session_id = %s
+                     WHERE session_id = %s
                     """,
-                    (self.tenant_profile, session_id, self.tenant_profile, session_id),
+                    (session_id, session_id),
                 )
 
         return inserted
@@ -362,11 +355,11 @@ class AlloyDBLedger:
             cur.execute(
                 """
                 INSERT INTO hermes_media_objects (
-                    tenant_profile, session_id, event_id, object_sha256,
+                    session_id, event_id, object_sha256,
                     status, gcs_uri, content_type, byte_size, summary_text
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (tenant_profile, object_sha256) DO UPDATE SET
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (object_sha256) DO UPDATE SET
                     status = CASE
                         WHEN hermes_media_objects.status = 'READY' THEN 'READY'
                         ELSE EXCLUDED.status
@@ -374,7 +367,6 @@ class AlloyDBLedger:
                     gcs_uri = COALESCE(hermes_media_objects.gcs_uri, EXCLUDED.gcs_uri)
                 """,
                 (
-                    self.tenant_profile,
                     session_id,
                     event_id,
                     rec.object_sha256,
@@ -398,8 +390,8 @@ class AlloyDBLedger:
     ) -> str:
         """Durably archive normalized transcript evidence before lossy compaction.
 
-        Idempotent: keyed on `(tenant_profile, session_id, transcript_sha256)` so
-        retries after a fail-closed block deduplicate cleanly.
+        Idempotent: keyed on `(session_id, transcript_sha256)` so retries after
+        a fail-closed block deduplicate cleanly.
         """
         gated_messages: list[dict[str, Any]] = []
         media_records: list[MediaRecord] = []
@@ -409,7 +401,6 @@ class AlloyDBLedger:
                 continue
             cleaned_text, recs = extract_text_and_gate_message(
                 msg,
-                tenant_profile=self.tenant_profile,
                 max_inline_bytes=self._config.max_inline_media_bytes,
                 gcs_bucket=self._config.gcs_bucket,
                 gcs_prefix=self._config.gcs_prefix,
@@ -426,20 +417,19 @@ class AlloyDBLedger:
         canonical_payload = json.dumps(gated_messages, sort_keys=True, ensure_ascii=False)
         transcript_sha256 = compute_sha256(canonical_payload)
 
-        with self._pool.transaction(self.tenant_profile) as cur:
+        with self._pool.transaction() as cur:
             cur.execute(
                 """
                 INSERT INTO hermes_checkpoints (
-                    tenant_profile, session_id, agent_context,
+                    session_id, agent_context,
                     transcript_sha256, message_count, payload
                 )
-                VALUES (%s, %s, %s, %s, %s, %s::jsonb)
-                ON CONFLICT (tenant_profile, session_id, transcript_sha256) DO UPDATE SET
+                VALUES (%s, %s, %s, %s, %s::jsonb)
+                ON CONFLICT (session_id, transcript_sha256) DO UPDATE SET
                     message_count = EXCLUDED.message_count
                 RETURNING checkpoint_id
                 """,
                 (
-                    self.tenant_profile,
                     session_id,
                     agent_context or "primary",
                     transcript_sha256,
@@ -454,14 +444,13 @@ class AlloyDBLedger:
                 cur.execute(
                     """
                     INSERT INTO hermes_media_objects (
-                        tenant_profile, session_id, object_sha256,
+                        session_id, object_sha256,
                         status, gcs_uri, content_type, byte_size, summary_text
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (tenant_profile, object_sha256) DO NOTHING
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (object_sha256) DO NOTHING
                     """,
                     (
-                        self.tenant_profile,
                         session_id,
                         rec.object_sha256,
                         rec.status,
@@ -488,16 +477,16 @@ class AlloyDBLedger:
         normalized_target = "user" if str(target).lower() == "user" else "memory"
         act = str(action).lower()
 
-        with self._pool.transaction(self.tenant_profile) as cur:
+        with self._pool.transaction() as cur:
             if previous_content:
                 prev_sha = compute_sha256(previous_content)
                 cur.execute(
                     """
                     UPDATE hermes_memory_entries
                        SET is_active = FALSE, updated_at = clock_timestamp()
-                     WHERE tenant_profile = %s AND target = %s AND entry_sha256 = %s
+                     WHERE target = %s AND entry_sha256 = %s
                     """,
-                    (self.tenant_profile, normalized_target, prev_sha),
+                    (normalized_target, prev_sha),
                 )
 
             if act in {"add", "patch", "replace"} and content:
@@ -505,14 +494,14 @@ class AlloyDBLedger:
                 cur.execute(
                     """
                     INSERT INTO hermes_memory_entries (
-                        tenant_profile, target, entry_sha256, content, is_active
+                        target, entry_sha256, content, is_active
                     )
-                    VALUES (%s, %s, %s, %s, TRUE)
-                    ON CONFLICT (tenant_profile, target, entry_sha256) DO UPDATE SET
+                    VALUES (%s, %s, %s, TRUE)
+                    ON CONFLICT (target, entry_sha256) DO UPDATE SET
                         is_active = TRUE,
                         updated_at = clock_timestamp()
                     """,
-                    (self.tenant_profile, normalized_target, entry_sha, content),
+                    (normalized_target, entry_sha, content),
                 )
             elif act == "remove" and content and not previous_content:
                 entry_sha = compute_sha256(content)
@@ -520,21 +509,20 @@ class AlloyDBLedger:
                     """
                     UPDATE hermes_memory_entries
                        SET is_active = FALSE, updated_at = clock_timestamp()
-                     WHERE tenant_profile = %s AND target = %s AND entry_sha256 = %s
+                     WHERE target = %s AND entry_sha256 = %s
                     """,
-                    (self.tenant_profile, normalized_target, entry_sha),
+                    (normalized_target, entry_sha),
                 )
 
     def list_active_l0_memory(self) -> dict[str, list[str]]:
-        with self._pool.transaction(self.tenant_profile, read_only=True) as cur:
+        with self._pool.transaction(read_only=True) as cur:
             cur.execute(
                 """
                 SELECT target, content
                   FROM hermes_memory_entries
-                 WHERE tenant_profile = %s AND is_active = TRUE
+                 WHERE is_active = TRUE
                  ORDER BY updated_at ASC
-                """,
-                (self.tenant_profile,),
+                """
             )
             grouped: dict[str, list[str]] = {"memory": [], "user": []}
             for row in cur.fetchall() or []:
@@ -562,7 +550,7 @@ class AlloyDBLedger:
                         candidates.append(p)
 
         synced = 0
-        with self._pool.transaction(self.tenant_profile) as cur:
+        with self._pool.transaction() as cur:
             for path in candidates:
                 resolved = path.resolve()
                 try:
@@ -584,17 +572,17 @@ class AlloyDBLedger:
                 cur.execute(
                     """
                     INSERT INTO hermes_agent_files (
-                        tenant_profile, rel_path, content, content_sha256, byte_size, updated_at
+                        rel_path, content, content_sha256, byte_size, updated_at
                     )
-                    VALUES (%s, %s, %s, %s, %s, clock_timestamp())
-                    ON CONFLICT (tenant_profile, rel_path) DO UPDATE SET
+                    VALUES (%s, %s, %s, %s, clock_timestamp())
+                    ON CONFLICT (rel_path) DO UPDATE SET
                         content = EXCLUDED.content,
                         content_sha256 = EXCLUDED.content_sha256,
                         byte_size = EXCLUDED.byte_size,
                         updated_at = clock_timestamp()
                     WHERE hermes_agent_files.content_sha256 <> EXCLUDED.content_sha256
                     """,
-                    (self.tenant_profile, rel_path, text, sha, len(raw_bytes)),
+                    (rel_path, text, sha, len(raw_bytes)),
                 )
                 synced += 1
 
@@ -606,15 +594,13 @@ class AlloyDBLedger:
         root.mkdir(parents=True, exist_ok=True)
         hydrated = 0
 
-        with self._pool.transaction(self.tenant_profile, read_only=True) as cur:
+        with self._pool.transaction(read_only=True) as cur:
             cur.execute(
                 """
                 SELECT rel_path, content
                   FROM hermes_agent_files
-                 WHERE tenant_profile = %s
                  ORDER BY rel_path ASC
-                """,
-                (self.tenant_profile,),
+                """
             )
             for row in cur.fetchall() or []:
                 rel_path, content = str(row[0]), str(row[1])
@@ -647,8 +633,8 @@ class AlloyDBLedger:
         after_dt = parse_time_bound(after)
         before_dt = parse_time_bound(before)
 
-        clauses = ["tenant_profile = %s"]
-        params: list[Any] = [self.tenant_profile]
+        clauses: list[str] = []
+        params: list[Any] = []
 
         if platform:
             clauses.append("platform = %s")
@@ -664,18 +650,18 @@ class AlloyDBLedger:
             like_pat = f"%{title_contains}%"
             params.extend([like_pat, like_pat])
 
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(clamped_limit)
         sql = f"""
             SELECT session_id, platform, title, model, message_count,
                    parent_session_id, lineage_path::text AS lineage_path,
                    summary, started_at, last_active_at
               FROM hermes_sessions
-             WHERE {' AND '.join(clauses)}
+              {where_sql}
              ORDER BY last_active_at DESC
              LIMIT %s
         """
         with self._pool.transaction(
-            self.tenant_profile,
             read_only=True,
             statement_timeout_ms=self._config.sql_query_timeout_ms,
         ) as cur:
@@ -712,8 +698,7 @@ class AlloyDBLedger:
                                     created_at DESC
                        ) AS rnk
                   FROM hermes_events
-                 WHERE tenant_profile = %(tenant)s
-                   AND tsv_content @@ websearch_to_tsquery('english', %(query)s)
+                 WHERE tsv_content @@ websearch_to_tsquery('english', %(query)s)
                    {where_extra}
                  LIMIT 30
             )
@@ -730,8 +715,7 @@ class AlloyDBLedger:
                 SELECT event_id,
                        ROW_NUMBER() OVER (ORDER BY similarity(content, %(query)s) DESC, created_at DESC) AS rnk
                   FROM hermes_events
-                 WHERE tenant_profile = %(tenant)s
-                   AND content %% %(query)s
+                 WHERE content %% %(query)s
                    {where_extra}
                  LIMIT 25
             )
@@ -749,8 +733,7 @@ class AlloyDBLedger:
                     SELECT event_id,
                            ROW_NUMBER() OVER (ORDER BY (content <@> %(query)s) ASC) AS rnk
                       FROM hermes_events
-                     WHERE tenant_profile = %(tenant)s
-                       AND (content <@> %(query)s) < 0
+                     WHERE (content <@> %(query)s) < 0
                        {where_extra}
                      ORDER BY (content <@> %(query)s) ASC
                      LIMIT 30
@@ -772,8 +755,7 @@ class AlloyDBLedger:
                     SELECT event_id,
                            ROW_NUMBER() OVER (ORDER BY embedding <=> (SELECT vec FROM qvec) ASC) AS rnk
                       FROM hermes_events
-                     WHERE tenant_profile = %(tenant)s
-                       AND embedding IS NOT NULL
+                     WHERE embedding IS NOT NULL
                        {where_extra}
                      ORDER BY embedding <=> (SELECT vec FROM qvec) ASC
                      LIMIT 25
@@ -827,7 +809,6 @@ class AlloyDBLedger:
 
         filter_clauses: list[str] = []
         params: dict[str, Any] = {
-            "tenant": self.tenant_profile,
             "query": query.strip(),
             "embed_model": self._config.embedding_model,
             "limit": clamped_limit,
@@ -868,7 +849,6 @@ class AlloyDBLedger:
             )
             try:
                 with self._pool.transaction(
-                    self.tenant_profile,
                     read_only=True,
                     statement_timeout_ms=self._config.sql_query_timeout_ms,
                 ) as cur:
@@ -898,7 +878,6 @@ class AlloyDBLedger:
         clamped_limit = max(1, min(int(limit), 100))
 
         with self._pool.transaction(
-            self.tenant_profile,
             read_only=True,
             statement_timeout_ms=self._config.sql_query_timeout_ms,
         ) as cur:
@@ -908,9 +887,9 @@ class AlloyDBLedger:
                        parent_session_id, lineage_path::text AS lineage_path,
                        summary, started_at, last_active_at
                   FROM hermes_sessions
-                 WHERE tenant_profile = %s AND session_id = %s
+                 WHERE session_id = %s
                 """,
-                (self.tenant_profile, session_id),
+                (session_id,),
             )
             sess_rows = _rows_to_dicts(cur)
             session_info = sess_rows[0] if sess_rows else None
@@ -923,13 +902,12 @@ class AlloyDBLedger:
                     SELECT event_id::text AS event_id, seq_no, turn_number, role,
                            author_name, tool_name, tool_call_id, content, tool_calls, created_at
                       FROM hermes_events
-                     WHERE tenant_profile = %s
-                       AND session_id = %s
+                     WHERE session_id = %s
                        AND seq_no BETWEEN %s AND %s
                      ORDER BY seq_no ASC
                      LIMIT %s
                     """,
-                    (self.tenant_profile, session_id, lo, hi, clamped_limit),
+                    (session_id, lo, hi, clamped_limit),
                 )
             else:
                 start = max(1, int(start_seq_no or 1))
@@ -938,13 +916,12 @@ class AlloyDBLedger:
                     SELECT event_id::text AS event_id, seq_no, turn_number, role,
                            author_name, tool_name, tool_call_id, content, tool_calls, created_at
                       FROM hermes_events
-                     WHERE tenant_profile = %s
-                       AND session_id = %s
+                     WHERE session_id = %s
                        AND seq_no >= %s
                      ORDER BY seq_no ASC
                      LIMIT %s
                     """,
-                    (self.tenant_profile, session_id, start, clamped_limit),
+                    (session_id, start, clamped_limit),
                 )
             events = _rows_to_dicts(cur)
 
@@ -955,12 +932,11 @@ class AlloyDBLedger:
         }
 
     def run_read_only_sql(self, sql: str, *, max_rows: int | None = None) -> dict[str, Any]:
-        """Execute an agent-authored read-only SQL query inside RLS + READ ONLY tx."""
+        """Execute an agent-authored read-only SQL query inside a READ ONLY transaction."""
         row_cap = max_rows or self._config.sql_query_max_rows
         wrapped_sql = validate_read_only_sql(sql, max_rows=row_cap)
 
         with self._pool.transaction(
-            self.tenant_profile,
             read_only=True,
             statement_timeout_ms=self._config.sql_query_timeout_ms,
         ) as cur:

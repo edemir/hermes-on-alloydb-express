@@ -55,10 +55,17 @@ def run_admin_migrate(
     runtime_role: str,
     connection_limit: int = 120,
     with_accelerators: bool = False,
+    reset_schema: bool = False,
 ) -> None:
     """Apply PG 18 schema, cap runtime role connections (<200 Express limit), and grant DML."""
     if not _SAFE_ROLE_RE.match(runtime_role):
         raise ValueError(f"Invalid AlloyDB runtime role identifier: {runtime_role!r}")
+
+    if reset_schema:
+        logger.warning("Resetting Hermes ledger tables (DROP TABLE IF EXISTS ... CASCADE).")
+        with pool.transaction() as cur:
+            for tbl in reversed(RUNTIME_TABLES):
+                cur.execute(f"DROP TABLE IF EXISTS public.{tbl} CASCADE")
 
     sql_dir = find_sql_dir()
     ledger.apply_sql_file(sql_dir / "001_schema.sql")
@@ -71,7 +78,7 @@ def run_admin_migrate(
     quoted_role = _quote_ident(runtime_role)
     clamped_limit = max(10, min(int(connection_limit), 150))
 
-    with pool.transaction(ledger.tenant_profile) as cur:
+    with pool.transaction() as cur:
         cur.execute(f"ALTER ROLE {quoted_role} CONNECTION LIMIT {clamped_limit}")
         cur.execute(f"GRANT USAGE ON SCHEMA public TO {quoted_role}")
         for tbl in RUNTIME_TABLES:
@@ -92,6 +99,7 @@ def run_bootstrap(
     apply_schema: bool = False,
     runtime_role: str | None = None,
     with_accelerators: bool = False,
+    reset_schema: bool = False,
 ) -> int:
     cfg = AlloyDBConfig.resolve(hermes_home=hermes_home)
     if cfg is None:
@@ -110,6 +118,7 @@ def run_bootstrap(
                 ledger,
                 runtime_role=runtime_role,
                 with_accelerators=with_accelerators,
+                reset_schema=reset_schema,
             )
             return 0
 
@@ -157,6 +166,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Also apply cardinality-gated 002_optional_scann_and_bm25.sql in migrate-admin",
     )
+    parser.add_argument(
+        "--reset-schema",
+        action="store_true",
+        default=os.environ.get("HERMES_ALLOYDB_RESET_SCHEMA", "").strip().lower() in {"1", "true", "yes"},
+        help="Drop existing hermes_* tables before applying 001_schema.sql (for clean schema upgrades)",
+    )
     args = parser.parse_args(argv)
     return run_bootstrap(
         args.action,
@@ -164,6 +179,7 @@ def main(argv: list[str] | None = None) -> int:
         apply_schema=args.apply_schema,
         runtime_role=args.runtime_role,
         with_accelerators=args.with_accelerators,
+        reset_schema=args.reset_schema,
     )
 
 

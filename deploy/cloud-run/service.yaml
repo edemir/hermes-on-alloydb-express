@@ -35,8 +35,6 @@ spec:
               value: "/tmp/hermes"
             - name: HERMES_ALLOYDB_DSN
               value: "postgresql://${DB_RUNTIME_ROLE_URLENC}@127.0.0.1:5432/postgres?connect_timeout=35"
-            - name: HERMES_ALLOYDB_TENANT_PROFILE
-              value: "${TENANT_PROFILE}"
             - name: VIBE_DB_POOL_MIN
               value: "0"
             - name: VIBE_DB_POOL_MAX
@@ -51,22 +49,28 @@ spec:
               value: "${PROJECT_ID}"
             - name: GOOGLE_CLOUD_LOCATION
               value: "global"
-            # Hermes requires a configured auth provider when binding non-loopback 0.0.0.0
-            # (runs behind Google Cloud Run IAP as the outer Google sign-in perimeter).
-            - name: HERMES_DASHBOARD_BASIC_AUTH_USERNAME
-              value: "admin"
-            - name: HERMES_DASHBOARD_BASIC_AUTH_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: "${WEBAPP_AUTH_SECRET}"
-                  key: latest
+            # True Google Cloud IAP Single Sign-On (fail-closed ES256 JWT + owner email allowlist;
+            # zero second password prompt, zero Secret Manager basic-auth credential).
+            - name: HERMES_IAP_OWNER_EMAIL
+              value: "${IAP_OWNER_EMAIL}"
+            - name: HERMES_INTERNAL_HOST
+              value: "127.0.0.1"
+            - name: HERMES_INTERNAL_PORT
+              value: "9120"
           startupProbe:
-            # Purely in-process TCP check — ZERO SQL queries so AlloyDB Express pauses after 15m idle!
-            tcpSocket:
+            # Zero-SQL HTTP probe checking local proxy + loopback Hermes listener (never wakes AlloyDB Express).
+            httpGet:
+              path: /_iap_proxy/alive
               port: 8080
             initialDelaySeconds: 3
             periodSeconds: 5
             failureThreshold: 24
+          livenessProbe:
+            httpGet:
+              path: /_iap_proxy/alive
+              port: 8080
+            periodSeconds: 30
+            failureThreshold: 3
 
         - name: alloydb-proxy
           image: gcr.io/alloydb-connectors/alloydb-auth-proxy:latest

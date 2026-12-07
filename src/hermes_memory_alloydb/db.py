@@ -1,4 +1,4 @@
-"""Scale-to-zero-safe PostgreSQL 18 / AlloyDB Express connection pool & RLS helper."""
+"""Scale-to-zero-safe PostgreSQL 18 / AlloyDB Express connection pool."""
 
 from __future__ import annotations
 
@@ -21,9 +21,6 @@ class AlloyDBPool:
       - `max_size <= 10`: respects AlloyDB Express's 200 max_connections cap.
       - `connect_timeout >= 35`: rides out ~20s cold wakes cleanly without failing.
       - Lazy initialization: constructing the pool never touches the network.
-      - Transaction-local RLS: every `transaction()` call sets
-        `set_config('app.tenant_profile', tenant_profile, true)` before running
-        any user or agent SQL.
     """
 
     def __init__(self, config: AlloyDBConfig, *, pool_override: Any = None) -> None:
@@ -69,13 +66,11 @@ class AlloyDBPool:
     @contextmanager
     def transaction(
         self,
-        tenant_profile: str | None = None,
         *,
         read_only: bool = False,
         statement_timeout_ms: int | None = None,
     ) -> Iterator[Any]:
-        """Yield a cursor inside an RLS-scoped transaction."""
-        profile = (tenant_profile or self._config.tenant_profile or "default").strip()
+        """Yield a cursor inside a managed PostgreSQL transaction."""
         pool = self._ensure_pool()
 
         with pool.connection() as conn:
@@ -88,10 +83,6 @@ class AlloyDBPool:
                         # validate strictly as a positive integer.
                         timeout_int = max(100, min(int(statement_timeout_ms), 120_000))
                         cur.execute(f"SET LOCAL statement_timeout = {timeout_int}")
-                    cur.execute(
-                        "SELECT set_config('app.tenant_profile', %s, true)",
-                        (profile,),
-                    )
                     yield cur
                 conn.commit()
             except Exception:

@@ -3,12 +3,13 @@ set -euo pipefail
 
 # Build a digest-pinned Hermes + AlloyDB Express image via Cloud Build,
 # execute VPC-private Cloud Run Jobs (admin schema migrate + live PG 18 smoke test),
-# and deploy Cloud Run Gen2 Service behind native Cloud Run IAP (zero GCS FUSE).
+# and deploy Cloud Run Gen2 Service behind native Cloud Run IAP SSO (zero GCS FUSE,
+# zero second password prompt).
 #
 # Required env vars:
 #   PROJECT_ID        — GCP / Argolis project ID
-#   REGION            — GCP region (e.g. us-central1)
-#   IAP_MEMBER        — Principal granted IAP + Cloud Run invoker (e.g. user:you@your-domain)
+#   REGION            — AlloyDB Express supported GCP region (e.g. us-west1)
+#   IAP_MEMBER        — Owner principal granted IAP + Cloud Run invoker (e.g. user:you@your-domain)
 #
 # Optional env vars:
 #   VPC_NETWORK        — VPC network name (default: hermes-vpc)
@@ -18,10 +19,10 @@ set -euo pipefail
 #   RUNTIME_SA_EMAIL   — Runtime SA email (default: sa-hermes-runtime@${PROJECT_ID}.iam.gserviceaccount.com)
 #   SERVICE_NAME       — Cloud Run service name (default: hermes-alloydb)
 #   AR_REPO            — Artifact Registry repo name (default: hermes-images)
-#   WEBAPP_AUTH_SECRET — Secret Manager secret for Hermes non-loopback gate (default: hermes-webapp-auth)
-#   TENANT_PROFILE     — RLS tenant profile namespace (default: default)
+#   IAP_OWNER_EMAIL    — Email(s) verified inside IAP JWT (defaults to IAP_MEMBER with `user:` stripped)
 #   GCS_MEDIA_BUCKET   — Optional GCS bucket for >64 KB media offload (default: "")
 #   HERMES_BASE_IMAGE  — Upstream Hermes base image (default: nousresearch/hermes-agent:latest)
+#   RESET_SCHEMA       — Set to "true" to drop & recreate hermes_* tables during migrate (default: "false")
 #   SKIP_SMOKE_TEST    — Set to "true" to skip live smoke test job (default: "false")
 
 : "${PROJECT_ID:?Set PROJECT_ID}"
@@ -37,10 +38,10 @@ SERVICE_NAME="${SERVICE_NAME:-hermes-alloydb}"
 MIGRATE_JOB_NAME="${SERVICE_NAME}-migrate"
 SMOKE_JOB_NAME="${SERVICE_NAME}-smoke"
 AR_REPO="${AR_REPO:-hermes-images}"
-WEBAPP_AUTH_SECRET="${WEBAPP_AUTH_SECRET:-hermes-webapp-auth}"
-TENANT_PROFILE="${TENANT_PROFILE:-default}"
+IAP_OWNER_EMAIL="${IAP_OWNER_EMAIL:-${IAP_MEMBER#user:}}"
 GCS_MEDIA_BUCKET="${GCS_MEDIA_BUCKET:-}"
 HERMES_BASE_IMAGE="${HERMES_BASE_IMAGE:-nousresearch/hermes-agent:latest}"
+RESET_SCHEMA="${RESET_SCHEMA:-false}"
 SKIP_SMOKE_TEST="${SKIP_SMOKE_TEST:-false}"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -91,7 +92,7 @@ open(sys.argv[2], "w").write(out)
 export SERVICE_NAME MIGRATE_JOB_NAME SMOKE_JOB_NAME PROJECT_ID REGION \
        VPC_NETWORK VPC_SUBNET CLUSTER_ID ADMIN_SA_EMAIL RUNTIME_SA_EMAIL \
        DB_ADMIN_ROLE_URLENC DB_RUNTIME_ROLE DB_RUNTIME_ROLE_URLENC \
-       HERMES_IMAGE_DIGEST TENANT_PROFILE GCS_MEDIA_BUCKET WEBAPP_AUTH_SECRET
+       HERMES_IMAGE_DIGEST IAP_OWNER_EMAIL GCS_MEDIA_BUCKET RESET_SCHEMA
 
 echo "==> 4. Deploying & executing VPC admin migration Cloud Run Job (${MIGRATE_JOB_NAME})..."
 render_tmpl "${REPO_ROOT}/deploy/cloud-run/job-migrate.yaml" "${TMP_DIR}/job-migrate.yaml"
@@ -115,7 +116,7 @@ if [[ "${SKIP_SMOKE_TEST}" != "true" ]]; then
     --wait
 fi
 
-echo "==> 6. Deploying digest-pinned Cloud Run Gen2 Service (${SERVICE_NAME}) behind native IAP..."
+echo "==> 6. Deploying digest-pinned Cloud Run Gen2 Service (${SERVICE_NAME}) behind native IAP SSO..."
 render_tmpl "${REPO_ROOT}/deploy/cloud-run/service.yaml" "${TMP_DIR}/service.yaml"
 gcloud run services replace "${TMP_DIR}/service.yaml" \
   --region="${REGION}" \
@@ -149,7 +150,7 @@ SERVICE_URL="$(gcloud run services describe "${SERVICE_NAME}" --region="${REGION
 cat <<EOF
 
 Deployment complete!
-  Service URL (IAP-protected): ${SERVICE_URL}
-  Webapp Basic Auth user     : admin
-  Webapp Basic Auth password : gcloud secrets versions access latest --secret=${WEBAPP_AUTH_SECRET} --project=${PROJECT_ID}
+  Service URL (IAP SSO) : ${SERVICE_URL}
+  Authorized IAP Owner  : ${IAP_OWNER_EMAIL}
+  Auth Mode             : Google Cloud IAP Single Sign-On (zero second password prompt)
 EOF

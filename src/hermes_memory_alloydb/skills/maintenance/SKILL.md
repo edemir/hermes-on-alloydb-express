@@ -5,7 +5,7 @@ description: Query your AlloyDB Express (PostgreSQL 18) raw event ledger effecti
 
 # AlloyDB Express Raw Event Ledger — Query Guide
 
-Your past conversation turns, tool outputs, pre-compaction checkpoints, and L0 notes live verbatim in AlloyDB Express (PostgreSQL 18), automatically isolated to your active profile via Row-Level Security (`FORCE ROW LEVEL SECURITY`).
+Your past conversation turns, tool outputs, pre-compaction checkpoints, and L0 notes live verbatim in your dedicated AlloyDB Express (PostgreSQL 18) cluster.
 
 ## Retrieval Playbook (Bitter Lesson Pattern)
 
@@ -16,7 +16,7 @@ Your past conversation turns, tool outputs, pre-compaction checkpoints, and L0 n
    - Never guess from a truncated snippet. Pass `session_id` + `around_seq_no` from a search hit to inspect exact surrounding user messages, assistant tool calls, and tool outputs.
 3. **Escalate to `alloydb_sql_query` for structured, temporal, or cross-session questions:**
    - Only read-only `SELECT` / `WITH` queries are permitted (enforced by both validator and `SET LOCAL TRANSACTION READ ONLY`).
-   - Tables available (all automatically RLS-filtered to your profile):
+   - Tables available:
      - `hermes_sessions (session_id, platform, title, model, cwd, summary, parent_session_id, lineage_path, message_count, started_at, last_active_at)`
      - `hermes_events (event_id, session_id, seq_no, turn_number, role, author_name, tool_name, content, tool_calls, metadata, created_at)`
      - `hermes_checkpoints (checkpoint_id, session_id, agent_context, message_count, payload, created_at)`

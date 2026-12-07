@@ -50,7 +50,6 @@ def _handle_command(args: argparse.Namespace) -> None:
         if cfg is None:
             print("AlloyDB provider: NOT CONFIGURED (HERMES_ALLOYDB_DSN / DATABASE_URL unset)")
             return
-        print(f"Tenant profile : {cfg.tenant_profile}")
         print(f"Pool           : min={cfg.pool_min}, max={cfg.pool_max}, connect_timeout={cfg.connect_timeout}s")
         print(f"GCS media mode : {cfg.gcs_bucket or 'disabled (zero-GCS default)'}")
         print(f"BM25 / Vectors : bm25={cfg.enable_bm25}, embeddings={cfg.enable_embeddings}")
@@ -97,7 +96,7 @@ def register_cli(subparser: argparse.ArgumentParser) -> None:
     subs.add_parser("hydrate", help="Hydrate SOUL.md, MEMORY.md, USER.md, skills from AlloyDB into HERMES_HOME")
     subs.add_parser("sync-files", help="Sync small text config/memory/skills files (<=64 KB) to AlloyDB")
 
-    sql_p = subs.add_parser("sql", help="Run a read-only RLS-scoped SQL query against the ledger")
+    sql_p = subs.add_parser("sql", help="Run a read-only SQL query against the ledger")
     sql_p.add_argument("query", help="Read-only SELECT or WITH query")
     sql_p.add_argument("--max-rows", type=int, default=100)
 

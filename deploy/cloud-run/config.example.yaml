@@ -1,7 +1,8 @@
 # Hermes Agent configuration tuned for:
 #   - Gemini 4 Neon on Google Vertex AI (IAM ADC on Cloud Run, global endpoint)
-#   - Prebuilt Hermes Webapp served by the Gateway on 0.0.0.0:8080 behind Cloud Run IAP
-#   - AlloyDB Express (PostgreSQL 18) Bitter-Lesson raw event ledger
+#   - Prebuilt Hermes Webapp bound strictly to loopback 127.0.0.1:9120 behind
+#     the in-container Google Cloud IAP JWT-verifying SSO proxy (0.0.0.0:8080)
+#   - Dedicated single-owner AlloyDB Express (PostgreSQL 18) raw event ledger
 #   - Fail-closed API v2 pre-compress checkpoints (never lose raw evidence on compaction)
 
 model:
@@ -16,8 +17,8 @@ vertex:
 
 webapp:
   enabled: true
-  host: 0.0.0.0
-  port: 8080
+  host: 127.0.0.1
+  port: 9120
 
 memory:
   # Built-in bounded MEMORY.md / USER.md act as the frozen L0 hot cache

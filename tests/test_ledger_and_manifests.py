@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 import sys
 import unittest
 from pathlib import Path
@@ -16,12 +15,16 @@ from hermes_memory_alloydb.ledger import AlloyDBLedger
 
 
 class TestSQLAndDeployInvariants(unittest.TestCase):
-    def test_base_schema_enforces_rls_and_cardinality_restraint(self) -> None:
+    def test_base_schema_is_single_owner_and_cardinality_restrained(self) -> None:
         ddl = (REPO_ROOT / "sql" / "001_schema.sql").read_text(encoding="utf-8")
+        ddl_no_comments = "\n".join(
+            line.split("--", 1)[0] for line in ddl.splitlines()
+        )
 
-        # Must enforce ENABLE + FORCE ROW LEVEL SECURITY on all 6 tables
-        self.assertIn("ENABLE ROW LEVEL SECURITY", ddl)
-        self.assertIn("FORCE ROW LEVEL SECURITY", ddl)
+        # Single-owner dedicated cluster: no tenant_profile / RLS boilerplate
+        self.assertNotIn("ROW LEVEL SECURITY", ddl_no_comments)
+        self.assertNotIn("tenant_profile", ddl_no_comments)
+
         for tbl in (
             "hermes_sessions",
             "hermes_events",
@@ -30,11 +33,7 @@ class TestSQLAndDeployInvariants(unittest.TestCase):
             "hermes_agent_files",
             "hermes_media_objects",
         ):
-            self.assertIn(f"'{tbl}'", ddl)
-
-        ddl_no_comments = "\n".join(
-            line.split("--", 1)[0] for line in ddl.splitlines()
-        )
+            self.assertIn(f"CREATE TABLE IF NOT EXISTS {tbl}", ddl_no_comments)
 
         # Must NOT attach ScaNN, HNSW, or BM25 indexes on empty/small (<2,000 rows) base schema
         self.assertNotRegex(ddl_no_comments, r"(?i)CREATE\s+INDEX.*\bUSING\s+(scann|hnsw|bm25)\b")
@@ -61,8 +60,9 @@ class TestSQLAndDeployInvariants(unittest.TestCase):
         self.assertIn("ORDER BY (content <@> %(query)s) ASC", sql)
         self.assertNotRegex(sql, r"<@>[^\n]*DESC")
         self.assertIn("google_ml.embedding(", sql)
+        self.assertNotIn("tenant_profile", sql)
 
-    def test_cloud_run_manifest_meets_scale_to_zero_and_security_invariants(self) -> None:
+    def test_cloud_run_manifest_meets_iap_sso_and_scale_to_zero_invariants(self) -> None:
         manifest = (REPO_ROOT / "deploy" / "cloud-run" / "service.yaml").read_text(encoding="utf-8")
         self.assertIn('run.googleapis.com/iap-enabled: "true"', manifest)
         self.assertIn('autoscaling.knative.dev/minScale: "0"', manifest)
@@ -76,8 +76,12 @@ class TestSQLAndDeployInvariants(unittest.TestCase):
         self.assertIn("--http-address=0.0.0.0", manifest)
         self.assertIn("--http-port=9090", manifest)
         self.assertIn("path: /startup", manifest)
-        self.assertIn("HERMES_DASHBOARD_BASIC_AUTH_PASSWORD", manifest)
-        self.assertIn("secretKeyRef:", manifest)
+        # IAP-only SSO: owner email allowlist, zero-SQL health probe, NO Basic Auth / Secret Manager password
+        self.assertIn("HERMES_IAP_OWNER_EMAIL", manifest)
+        self.assertIn("path: /_iap_proxy/alive", manifest)
+        self.assertNotIn("HERMES_DASHBOARD_BASIC_AUTH", manifest)
+        self.assertNotIn("WEBAPP_AUTH_SECRET", manifest)
+        self.assertNotIn("TENANT_PROFILE", manifest)
         # Zero GCS FUSE volume mounts
         self.assertNotIn("gcsfuse", manifest.lower())
         self.assertNotIn("csi:", manifest.lower())
@@ -99,23 +103,26 @@ class TestSQLAndDeployInvariants(unittest.TestCase):
         self.assertIn("--psc", smoke)
         self.assertIn("--auto-iam-authn", smoke)
 
-    def test_hermes_config_matches_vertex_gemini4_and_webapp_schema(self) -> None:
+    def test_hermes_config_matches_vertex_gemini4_and_loopback_webapp(self) -> None:
         cfg_text = (REPO_ROOT / "deploy" / "cloud-run" / "config.example.yaml").read_text(encoding="utf-8")
         self.assertIn("provider: vertex", cfg_text)
         self.assertIn("default: google/gemini-4-neon", cfg_text)
         self.assertIn("region: global", cfg_text)
         self.assertIn("webapp:", cfg_text)
-        self.assertIn("host: 0.0.0.0", cfg_text)
+        self.assertIn("host: 127.0.0.1", cfg_text)
+        self.assertIn("port: 9120", cfg_text)
         self.assertIn("provider: alloydb", cfg_text)
         self.assertIn("checkpoint_required: true", cfg_text)
 
-    def test_entrypoint_has_no_background_db_polling_timer(self) -> None:
+    def test_entrypoint_launches_iap_proxy_without_db_polling_timer(self) -> None:
         ep = (REPO_ROOT / "deploy" / "docker" / "entrypoint.sh").read_text(encoding="utf-8")
         self.assertNotRegex(ep, r"while\s+true.*sleep")
         self.assertIn("hermes-alloydb-bootstrap hydrate", ep)
         self.assertIn("hermes-alloydb-bootstrap flush", ep)
         self.assertIn("hermes-alloydb-bootstrap migrate-admin", ep)
         self.assertIn("hermes_memory_alloydb.smoke_test", ep)
+        self.assertIn("hermes_memory_alloydb.iap_proxy", ep)
+        self.assertIn("HERMES_DASHBOARD_SESSION_TOKEN", ep)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""End-to-end provider lifecycle, API v2 checkpoint, RLS, and zero-GCS file sync tests."""
+"""End-to-end provider lifecycle, API v2 checkpoint, and zero-GCS file sync tests."""
 
 from __future__ import annotations
 
@@ -36,13 +36,13 @@ class FakeCursor:
             raise RuntimeError("simulated AlloyDB outage")
 
         if "SELECT COALESCE(MAX(SEQ_NO), 0)" in norm:
-            sid = params[1]
+            sid = params[0]
             self.description = [("max",)]
             self._rows = [(self._pool.max_seq.get(sid, 0),)]
             return
 
         if "INSERT INTO HERMES_EVENTS" in norm:
-            sid, seq_no = params[1], params[2]
+            sid, seq_no = params[0], params[1]
             self._pool.max_seq[sid] = max(self._pool.max_seq.get(sid, 0), int(seq_no))
             ev_id = f"ev-{sid}-{seq_no}"
             self._pool.events.append((ev_id, params))
@@ -58,20 +58,15 @@ class FakeCursor:
             return
 
         if "INSERT INTO HERMES_AGENT_FILES" in norm:
-            tenant, rel_path, content = params[0], params[1], params[2]
-            self._pool.files[(tenant, rel_path)] = content
+            rel_path, content = params[0], params[1]
+            self._pool.files[rel_path] = content
             self.description = []
             self._rows = []
             return
 
         if "SELECT REL_PATH, CONTENT FROM HERMES_AGENT_FILES" in norm:
-            tenant = params[0]
             self.description = [("rel_path",), ("content",)]
-            self._rows = [
-                (rp, content)
-                for (t, rp), content in sorted(self._pool.files.items())
-                if t == tenant
-            ]
+            self._rows = sorted(self._pool.files.items())
             return
 
         if "FROM HERMES_SESSIONS" in norm and norm.startswith("SELECT SESSION_ID"):
@@ -163,7 +158,7 @@ class FakePool:
         self.executed: list[tuple[str, Any]] = []
         self.events: list[tuple[str, Any]] = []
         self.checkpoints: list[tuple[str, Any]] = []
-        self.files: dict[tuple[str, str], str] = {}
+        self.files: dict[str, str] = {}
         self.max_seq: dict[str, int] = {}
         self.closed = False
         self.fail_on_checkpoint = False
@@ -218,7 +213,7 @@ class TestAlloyDBMemoryProvider(unittest.TestCase):
         self.assertTrue(with_dsn.is_available())
         self.assertEqual(pool.executed, [])
 
-    def test_sync_turn_and_four_read_only_tools_enforce_rls(self) -> None:
+    def test_sync_turn_and_four_read_only_tools_work_without_rls_overhead(self) -> None:
         pool = FakePool()
         prov = self._make_provider(pool)
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -226,7 +221,6 @@ class TestAlloyDBMemoryProvider(unittest.TestCase):
                 "sess-1",
                 hermes_home=tmpdir,
                 platform="telegram",
-                agent_identity="work-bot",
                 user_id="u-123",
                 user_name="Alice",
             )
@@ -248,9 +242,9 @@ class TestAlloyDBMemoryProvider(unittest.TestCase):
             )
             self.assertEqual(len(pool.events), 4)
 
-            # Verify RLS set_config was executed with tenant_profile='work-bot'
-            rls_calls = [p for sql, p in pool.executed if "set_config('app.tenant_profile'" in sql]
-            self.assertTrue(any(p == ("work-bot",) for p in rls_calls))
+            # Confirm zero RLS set_config overhead in dedicated single-owner mode
+            rls_calls = [sql for sql, _ in pool.executed if "app.tenant_profile" in sql]
+            self.assertEqual(rls_calls, [])
 
             # Verify all 4 Bitter-Lesson tools work and enforce READ ONLY transactions
             schemas = prov.get_tool_schemas()
@@ -287,7 +281,7 @@ class TestAlloyDBMemoryProvider(unittest.TestCase):
         self.assertEqual(prov.pre_compress_checkpoint_api_version, 2)
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            prov.initialize("sub-sess-9", hermes_home=tmpdir, agent_context="subagent", agent_identity="coder")
+            prov.initialize("sub-sess-9", hermes_home=tmpdir, agent_context="subagent")
 
             # sync_turn is skipped for subagents per Hermes contract
             prov.sync_turn("u", "a", session_id="sub-sess-9")
@@ -321,14 +315,14 @@ class TestAlloyDBMemoryProvider(unittest.TestCase):
             # Oversized (>64 KB) file must be skipped
             (src / "skills" / "huge.md").write_text("X" * 70_000, encoding="utf-8")
 
-            prov.initialize("s-files", hermes_home=src_dir, agent_identity="alpha")
+            prov.initialize("s-files", hermes_home=src_dir)
             synced = prov._ledger.sync_agent_files_to_db(src)  # type: ignore[union-attr]
             self.assertEqual(synced, 3)
-            self.assertNotIn(("alpha", ".env"), pool.files)
-            self.assertNotIn(("alpha", "skills/huge.md"), pool.files)
+            self.assertNotIn(".env", pool.files)
+            self.assertNotIn("skills/huge.md", pool.files)
 
             # Inject a malicious traversal path into DB to confirm hydrate blocks it
-            pool.files[("alpha", "../escaped.txt")] = "pwned"
+            pool.files["../escaped.txt"] = "pwned"
 
             hydrated = prov._ledger.hydrate_agent_files_from_db(dst_dir)  # type: ignore[union-attr]
             self.assertEqual(hydrated, 3)
@@ -356,8 +350,14 @@ class TestAlloyDBMemoryProvider(unittest.TestCase):
 
         admin_pool = FakePool()
         db_pool = AlloyDBPool(AlloyDBConfig(dsn=dsn), pool_override=admin_pool)
-        run_admin_migrate(db_pool, AlloyDBLedger(db_pool), runtime_role="sa-hermes-runtime@my-proj.iam")
+        run_admin_migrate(
+            db_pool,
+            AlloyDBLedger(db_pool),
+            runtime_role="sa-hermes-runtime@my-proj.iam",
+            reset_schema=True,
+        )
         sqls = [s for s, _ in admin_pool.executed]
+        self.assertTrue(any("DROP TABLE IF EXISTS public.hermes_events CASCADE" in s for s in sqls))
         self.assertTrue(any('ALTER ROLE "sa-hermes-runtime@my-proj.iam" CONNECTION LIMIT 120' in s for s in sqls))
         self.assertTrue(any('GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.hermes_events TO "sa-hermes-runtime@my-proj.iam"' in s for s in sqls))
         # Reject unsafe role strings

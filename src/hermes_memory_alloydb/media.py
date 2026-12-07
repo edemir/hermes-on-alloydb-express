@@ -5,7 +5,7 @@ Enforces the AlloyDB Express 20 GB storage hygiene invariant:
   - Default mode (zero-GCS): strip oversized data URIs into deterministic SHA-256
     stubs recorded as `status = 'STUB_ONLY'` in `hermes_media_objects`.
   - Optional GCS mode (`gcs_bucket` configured): upload binary bytes via the GCS
-    API (never FUSE) into `gs://<bucket>/<prefix>/<tenant>/<sha256>.<ext>` and
+    API (never FUSE) into `gs://<bucket>/<prefix>/<sha256>.<ext>` and
     replace the inline payload with a compact `gcs_uri` pointer (`status = 'READY'`).
 """
 
@@ -67,7 +67,6 @@ def _guess_ext(content_type: str) -> str:
 def sanitize_and_gate_content(
     text: str,
     *,
-    tenant_profile: str,
     max_inline_bytes: int = 65_536,
     gcs_bucket: str | None = None,
     gcs_prefix: str = "hermes-media",
@@ -105,8 +104,7 @@ def sanitize_and_gate_content(
         ext = _guess_ext(mime)
 
         if gcs_bucket:
-            safe_tenant = re.sub(r"[^a-zA-Z0-9._-]", "_", tenant_profile)
-            object_name = f"{gcs_prefix.strip('/')}/{safe_tenant}/{digest}.{ext}"
+            object_name = f"{gcs_prefix.strip('/')}/{digest}.{ext}"
             try:
                 gcs_uri = upload_fn(gcs_bucket, object_name, raw_bytes, mime)
                 records.append(
@@ -150,7 +148,6 @@ def sanitize_and_gate_content(
 def extract_text_and_gate_message(
     message: dict[str, Any],
     *,
-    tenant_profile: str,
     max_inline_bytes: int = 65_536,
     gcs_bucket: str | None = None,
     gcs_prefix: str = "hermes-media",
@@ -163,7 +160,6 @@ def extract_text_and_gate_message(
     if isinstance(content, str):
         return sanitize_and_gate_content(
             content,
-            tenant_profile=tenant_profile,
             max_inline_bytes=max_inline_bytes,
             gcs_bucket=gcs_bucket,
             gcs_prefix=gcs_prefix,
@@ -176,7 +172,6 @@ def extract_text_and_gate_message(
             if isinstance(block, str):
                 cleaned, recs = sanitize_and_gate_content(
                     block,
-                    tenant_profile=tenant_profile,
                     max_inline_bytes=max_inline_bytes,
                     gcs_bucket=gcs_bucket,
                     gcs_prefix=gcs_prefix,
@@ -189,7 +184,6 @@ def extract_text_and_gate_message(
                 if btype == "text" and isinstance(block.get("text"), str):
                     cleaned, recs = sanitize_and_gate_content(
                         block["text"],
-                        tenant_profile=tenant_profile,
                         max_inline_bytes=max_inline_bytes,
                         gcs_bucket=gcs_bucket,
                         gcs_prefix=gcs_prefix,
@@ -202,7 +196,6 @@ def extract_text_and_gate_message(
                     url = img.get("url", "") if isinstance(img, dict) else str(img or "")
                     cleaned, recs = sanitize_and_gate_content(
                         url,
-                        tenant_profile=tenant_profile,
                         max_inline_bytes=max_inline_bytes,
                         gcs_bucket=gcs_bucket,
                         gcs_prefix=gcs_prefix,

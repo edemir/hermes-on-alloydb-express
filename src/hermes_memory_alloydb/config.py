@@ -74,7 +74,6 @@ class AlloyDBConfig:
     """
 
     dsn: str
-    tenant_profile: str = "default"
     pool_min: int = DEFAULT_POOL_MIN
     pool_max: int = DEFAULT_POOL_MAX
     pool_max_idle_sec: float = DEFAULT_POOL_MAX_IDLE_SEC
@@ -97,7 +96,6 @@ class AlloyDBConfig:
         cls,
         *,
         hermes_home: str | Path | None = None,
-        profile_name: str | None = None,
         secret_lookup: Callable[[str], str | None] | None = None,
         env: Mapping[str, str] | None = None,
     ) -> "AlloyDBConfig | None":
@@ -121,13 +119,6 @@ class AlloyDBConfig:
         if not dsn:
             return None
 
-        tenant_profile = (
-            environ.get("HERMES_ALLOYDB_TENANT_PROFILE")
-            or file_cfg.get("tenant_profile")
-            or profile_name
-            or "default"
-        ).strip() or "default"
-
         gcs_bucket_raw = (
             environ.get("HERMES_ALLOYDB_GCS_BUCKET")
             or file_cfg.get("gcs_bucket")
@@ -143,7 +134,6 @@ class AlloyDBConfig:
 
         return cls(
             dsn=dsn,
-            tenant_profile=tenant_profile,
             # Hard-enforce min_size=0 for scale-to-zero safety.
             pool_min=0,
             pool_max=_parse_int(

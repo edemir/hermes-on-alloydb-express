@@ -3,13 +3,17 @@ set -euo pipefail
 
 # Provision an Argolis-ready, passwordless IAM AlloyDB Express (PostgreSQL 18)
 # cluster + Zonal PSC primary instance + VPC/subnet (if absent) + IAP identity
-# + separate admin & runtime Service Accounts + Webapp auth secret.
+# + separate admin & runtime Service Accounts.
+#
+# Architecture:
+#   1 owner / project -> 1 Hermes profile -> 1 dedicated AlloyDB Express cluster
+#   behind Google Cloud Run IAP SSO (zero Secret Manager passwords, zero GCS FUSE).
 #
 # Zero GCS buckets are created unless GCS_MEDIA_BUCKET is explicitly set.
 #
 # Required env vars:
 #   PROJECT_ID   — Target Google Cloud / Argolis project ID
-#   REGION       — GCP region (e.g. us-central1)
+#   REGION       — AlloyDB Express supported GCP region (e.g. us-west1)
 #
 # Optional env vars:
 #   VPC_NETWORK       — VPC network name (default: hermes-vpc; created if absent)
@@ -18,11 +22,10 @@ set -euo pipefail
 #   CLUSTER_ID        — AlloyDB Express cluster ID (default: hermes-express)
 #   ADMIN_SA_ID       — Migration job admin SA ID (default: sa-hermes-admin)
 #   RUNTIME_SA_ID     — Cloud Run runtime SA ID (default: sa-hermes-runtime)
-#   WEBAPP_AUTH_SECRET — Secret Manager secret for Hermes non-loopback gate (default: hermes-webapp-auth)
 #   GCS_MEDIA_BUCKET  — Optional GCS bucket for >64 KB media offload (default: unset / zero-GCS)
 
 : "${PROJECT_ID:?Set PROJECT_ID}"
-: "${REGION:?Set REGION (e.g. us-central1)}"
+: "${REGION:?Set REGION (e.g. us-west1)}"
 
 VPC_NETWORK="${VPC_NETWORK:-hermes-vpc}"
 VPC_SUBNET="${VPC_SUBNET:-hermes-subnet}"
@@ -30,7 +33,6 @@ VPC_SUBNET_RANGE="${VPC_SUBNET_RANGE:-10.20.0.0/24}"
 CLUSTER_ID="${CLUSTER_ID:-hermes-express}"
 ADMIN_SA_ID="${ADMIN_SA_ID:-sa-hermes-admin}"
 RUNTIME_SA_ID="${RUNTIME_SA_ID:-sa-hermes-runtime}"
-WEBAPP_AUTH_SECRET="${WEBAPP_AUTH_SECRET:-hermes-webapp-auth}"
 
 ADMIN_SA_EMAIL="${ADMIN_SA_ID}@${PROJECT_ID}.iam.gserviceaccount.com"
 RUNTIME_SA_EMAIL="${RUNTIME_SA_ID}@${PROJECT_ID}.iam.gserviceaccount.com"
@@ -49,7 +51,6 @@ gcloud services enable \
   aiplatform.googleapis.com \
   cloudbuild.googleapis.com \
   artifactregistry.googleapis.com \
-  secretmanager.googleapis.com \
   --project="${PROJECT_ID}"
 
 ACCESS_TOKEN="${CLOUDSDK_AUTH_ACCESS_TOKEN:-$(gcloud auth print-access-token)}"
@@ -126,30 +127,14 @@ for role in roles/alloydb.client roles/alloydb.databaseUser roles/aiplatform.use
   bind_project_role "serviceAccount:${RUNTIME_SA_EMAIL}" "${role}"
 done
 
-echo "==> 5. Creating Secret Manager secret (${WEBAPP_AUTH_SECRET}) for Hermes non-loopback auth gate..."
-if ! gcloud secrets describe "${WEBAPP_AUTH_SECRET}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
-  gcloud secrets create "${WEBAPP_AUTH_SECRET}" \
-    --replication-policy=automatic \
-    --project="${PROJECT_ID}"
-  openssl rand -base64 24 | tr -d '\n' | gcloud secrets versions add "${WEBAPP_AUTH_SECRET}" \
-    --data-file=- \
-    --project="${PROJECT_ID}" >/dev/null
-fi
-
-gcloud secrets add-iam-policy-binding "${WEBAPP_AUTH_SECRET}" \
-  --member="serviceAccount:${RUNTIME_SA_EMAIL}" \
-  --role="roles/secretmanager.secretAccessor" \
-  --project="${PROJECT_ID}" \
-  --quiet >/dev/null
-
 if [[ -n "${GCS_MEDIA_BUCKET:-}" ]]; then
-  echo "==> 5b. Optional GCS media bucket configured (${GCS_MEDIA_BUCKET}); granting scoped objectAdmin..."
+  echo "==> 5. Optional GCS media bucket configured (${GCS_MEDIA_BUCKET}); granting scoped objectAdmin..."
   gcloud storage buckets add-iam-policy-binding "gs://${GCS_MEDIA_BUCKET}" \
     --member="serviceAccount:${RUNTIME_SA_EMAIL}" \
     --role="roles/storage.objectAdmin" \
     --quiet >/dev/null
 else
-  echo "==> 5b. Zero-GCS mode active (GCS_MEDIA_BUCKET unset; skipping GCS IAM)."
+  echo "==> 5. Zero-GCS mode active (GCS_MEDIA_BUCKET unset; skipping GCS IAM)."
 fi
 
 echo "==> 6. Creating IAM-only AlloyDB Express (POSTGRES_18, PSC) cluster (${CLUSTER_ID})..."
@@ -273,7 +258,7 @@ fi
 cat <<EOF
 
 Provisioning complete!
-Next step — build, migrate, smoke-test, and deploy behind Cloud Run IAP:
+Next step — build, migrate, smoke-test, and deploy behind Cloud Run IAP SSO:
   export PROJECT_ID="${PROJECT_ID}"
   export REGION="${REGION}"
   export VPC_NETWORK="${VPC_NETWORK}"
