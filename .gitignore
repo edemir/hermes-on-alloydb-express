@@ -17,3 +17,8 @@ htmlcov/
 *.db-wal
 *.db-shm
 .DS_Store
+.terraform/
+*.tfstate
+*.tfstate.*
+terraform.tfvars
+.terraform.lock.hcl

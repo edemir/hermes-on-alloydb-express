@@ -62,18 +62,25 @@ flowchart LR
 │   ├── cli.py                           # `hermes alloydb <status|migrate|hydrate|sync-files|sql>`
 │   ├── bootstrap_home.py                # Cloud Run boot hydration, SIGTERM flush, and admin migrate helper
 │   └── smoke_test.py                    # Live VPC Cloud Run Job smoke test against AlloyDB Express PG 18
+├── infra/terraform/                     # Auditable pure-HCL Terraform blueprint (plan -> apply -> destroy, zero local-exec)
+│   ├── versions.tf                      # Terraform >= 1.6 + Google / Google-Beta providers
+│   ├── variables.tf                     # Validated inputs (AlloyDB Express regions, immutable @sha256 digest)
+│   ├── main.tf                          # AlloyDB Express PG 18, PSC, Cloud DNS, SAs, Cloud Run Gen2 + IAP SSO
+│   ├── outputs.tf                       # Service URL, migrate/smoke commands, PSC details
+│   └── terraform.tfvars.example         # Starter variables file
 ├── deploy/
 │   ├── docker/
 │   │   ├── Dockerfile                   # Hermes Agent + plugin + PyJWT[crypto] baked in (zero GCS FUSE)
-│   │   └── entrypoint.sh                # Boot hydrate + loopback Hermes + IAP SSO proxy + graceful flush
+│   │   └── entrypoint.sh                # Boot hydrate (files + state.db UI cache) + loopback Hermes + IAP SSO proxy
 │   ├── gcp/
-│   │   └── provision_alloydb_express.sh # Passwordless IAM AlloyDB Express (PG 18) + PSC + Cloud DNS + SAs
+│   │   └── provision_alloydb_express.sh # Optional bash alternative for AlloyDB Express + PSC + DNS + SAs
 │   └── cloud-run/
-│       ├── service.yaml                 # 2-container Cloud Run Gen2 (Hermes + alloydb-auth-proxy, IAP SSO, minScale=0)
+│       ├── cloudbuild.yaml              # Builds digest-pinned image from source inside your own GCP project
+│       ├── service.yaml                 # Reference Cloud Run Gen2 manifest (Hermes + alloydb-auth-proxy, IAP SSO)
 │       ├── job-migrate.yaml             # VPC Cloud Run Job (admin SA: schema + CONNECTION LIMIT 120 + DML grants)
 │       ├── job-smoke.yaml               # VPC Cloud Run Job (runtime SA: live PG 18 integration verification)
 │       ├── config.example.yaml          # Gemini 4 Neon (Vertex AI) + loopback webapp + `provider: alloydb`
-│       └── deploy_cloud_run.sh          # Cloud Build + `@sha256` digest-pinned deploy + IAP bindings
+│       └── deploy_cloud_run.sh          # Optional bash alternative for Cloud Run deploy + IAP bindings
 └── tests/                               # Unit, IAP proxy, & static guardrail tests
 ```
 
@@ -111,25 +118,32 @@ Once your ledger grows past **2,000 events**, apply the cardinality-gated AlloyD
 hermes alloydb migrate --with-accelerators
 ```
 
-### 2. Provision AlloyDB Express & Deploy to Cloud Run (IAP SSO, Zero GCS FUSE)
+### 2. Deploy to GCP with Auditable Terraform (Recommended — Zero Third-Party Images)
+
+Build the container **from source in your own GCP project**, inspect every resource via `terraform plan`, apply, and tear down cleanly anytime with `terraform destroy` (see [infra/terraform/README.md](infra/terraform/README.md) for full details):
 
 ```bash
+# 1. Build from source into your own Artifact Registry & get immutable @sha256 digest
 export PROJECT_ID="your-gcp-project"
-export REGION="us-west1"        # AlloyDB Express supported preview region
-export VPC_NETWORK="default"
-export VPC_SUBNET="default"
-export CLUSTER_ID="hermes-express"
+export REGION="us-west1"
+gcloud artifacts repositories create hermes-images --repository-format=docker --location="${REGION}" --project="${PROJECT_ID}"
+gcloud builds submit . --project="${PROJECT_ID}" --region="${REGION}" \
+  --config=deploy/cloud-run/cloudbuild.yaml \
+  --substitutions="_IMAGE_TAG=${REGION}-docker.pkg.dev/${PROJECT_ID}/hermes-images/hermes-alloydb:latest"
 
-# Optional: omit for zero-GCS mode, or set to offload >64 KB media blobs via GCS API
-# export GCS_MEDIA_BUCKET="your-hermes-media-bucket"
+# 2. Review plan & apply pure-HCL Terraform blueprint (zero local-exec hooks)
+cd infra/terraform
+cp terraform.tfvars.example terraform.tfvars   # set project_id, owner_email, image_digest
+terraform init
+terraform plan
+terraform apply
 
-# 1. Provision passwordless IAM AlloyDB Express (PG 18) + PSC + Cloud DNS + SAs
-./deploy/gcp/provision_alloydb_express.sh
-
-# 2. Build digest-pinned image, run VPC migrate + smoke jobs, & deploy behind IAP SSO
-export IAP_MEMBER="user:you@company.com"
-./deploy/cloud-run/deploy_cloud_run.sh
+# 3. Run one-time VPC schema migration (+ optional live smoke test)
+$(terraform output -raw migrate_command)
+$(terraform output -raw smoke_command)
 ```
+
+*(Prefer pure `gcloud` bash scripts without Terraform? [provision_alloydb_express.sh](deploy/gcp/provision_alloydb_express.sh) + [deploy_cloud_run.sh](deploy/cloud-run/deploy_cloud_run.sh) are also included.)*
 
 ---
 

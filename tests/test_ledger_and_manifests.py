@@ -126,6 +126,37 @@ class TestSQLAndDeployInvariants(unittest.TestCase):
         self.assertIn("hermes_memory_alloydb.iap_proxy", ep)
         self.assertIn("HERMES_DASHBOARD_SESSION_TOKEN", ep)
 
+    def test_terraform_blueprint_meets_audit_and_scale_to_zero_invariants(self) -> None:
+        tf_dir = REPO_ROOT / "infra" / "terraform"
+        main_tf = (tf_dir / "main.tf").read_text(encoding="utf-8")
+        main_tf_no_comments = "\n".join(
+            line.split("#", 1)[0] for line in main_tf.splitlines()
+        )
+        vars_tf = (tf_dir / "variables.tf").read_text(encoding="utf-8")
+
+        # Pure declarative HCL: zero hidden local-exec shell hooks
+        self.assertNotIn("local-exec", main_tf_no_comments)
+        self.assertNotIn("remote-exec", main_tf_no_comments)
+        self.assertNotIn("gcsfuse", main_tf_no_comments.lower())
+
+        # AlloyDB Express PSC primary + IAM users + ML flags
+        self.assertIn('data "google_alloydb_cluster" "express"', main_tf)
+        self.assertIn('resource "google_alloydb_instance" "primary"', main_tf)
+        self.assertIn('"alloydb.iam_authentication"', main_tf)
+        self.assertIn('user_type      = "ALLOYDB_IAM_USER"', main_tf)
+
+        # Cloud Run Gen2 + IAP SSO + scale-to-zero + no CPU throttling
+        self.assertIn("iap_enabled         = true", main_tf)
+        self.assertIn("min_instance_count = 0", main_tf)
+        self.assertIn("max_instance_count = 10", main_tf)
+        self.assertIn("cpu_idle          = false", main_tf)
+        self.assertIn("startup_cpu_boost = true", main_tf)
+        self.assertIn('path = "/_iap_proxy/alive"', main_tf)
+        self.assertIn("google_iap_web_cloud_run_service_iam_member", main_tf)
+
+        # Require immutable @sha256 image digest built in deployer's own project
+        self.assertIn("@sha256:", vars_tf)
+
 
 if __name__ == "__main__":
     unittest.main()

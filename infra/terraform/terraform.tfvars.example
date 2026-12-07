@@ -1,0 +1,13 @@
+project_id   = "my-gcp-project"
+region       = "us-west1"
+owner_email  = "you@your-company.com"
+image_digest = "us-west1-docker.pkg.dev/my-gcp-project/hermes-images/hermes-alloydb@sha256:REPLACE_WITH_YOUR_BUILD_DIGEST"
+
+# Optional overrides:
+# service_name            = "hermes-alloydb"
+# cluster_id              = "hermes-express"
+# vpc_network             = "default"
+# vpc_subnet              = "default"
+# create_private_dns_zone = true
+# gcs_media_bucket        = ""
+# deletion_protection     = false
