@@ -84,7 +84,7 @@ case "${MODE}" in
 
     # Persist the exact 43-char per-boot token into $HERMES_HOME/webapp/session-token (mode 0600)
     # so Hermes's loopback Webapp (`gateway.webapp_listener.browser_session_token`) honors it.
-    mkdir -p -m 700 "${HERMES_HOME}/webapp"
+    mkdir -p "${HERMES_HOME}/webapp"
     chmod 700 "${HERMES_HOME}/webapp"
     ( umask 077 && printf '%s\n' "${HERMES_DASHBOARD_SESSION_TOKEN}" > "${HERMES_HOME}/webapp/session-token" )
     chmod 600 "${HERMES_HOME}/webapp/session-token"
