@@ -338,6 +338,32 @@ class TestAlloyDBMemoryProvider(unittest.TestCase):
             self.assertEqual((dst / "skills" / "deploy" / "SKILL.md").read_text(encoding="utf-8"), "# Deploy skill")
             self.assertFalse((dst.parent / "escaped.txt").exists())
 
+    def test_live_smoke_runner_and_admin_migrate(self) -> None:
+        from hermes_memory_alloydb.bootstrap_home import run_admin_migrate
+        from hermes_memory_alloydb.config import AlloyDBConfig
+        from hermes_memory_alloydb.db import AlloyDBPool
+        from hermes_memory_alloydb.ledger import AlloyDBLedger
+        from hermes_memory_alloydb.smoke_test import run_live_smoke
+
+        pool = FakePool()
+        dsn = "postgresql://admin@127.0.0.1:5432/postgres?connect_timeout=35"
+        res = run_live_smoke(
+            pool_override=pool,
+            secret_lookup=lambda k: dsn if k == "HERMES_ALLOYDB_DSN" else None,
+        )
+        self.assertEqual(res["status"], "PASSED")
+        self.assertTrue(res["checkpoint_marker"].startswith("alloydb_checkpoint:"))
+
+        admin_pool = FakePool()
+        db_pool = AlloyDBPool(AlloyDBConfig(dsn=dsn), pool_override=admin_pool)
+        run_admin_migrate(db_pool, AlloyDBLedger(db_pool), runtime_role="sa-hermes-runtime@my-proj.iam")
+        sqls = [s for s, _ in admin_pool.executed]
+        self.assertTrue(any('ALTER ROLE "sa-hermes-runtime@my-proj.iam" CONNECTION LIMIT 120' in s for s in sqls))
+        self.assertTrue(any('GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.hermes_events TO "sa-hermes-runtime@my-proj.iam"' in s for s in sqls))
+        # Reject unsafe role strings
+        with self.assertRaises(ValueError):
+            run_admin_migrate(db_pool, AlloyDBLedger(db_pool), runtime_role="bad; DROP TABLE x")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,35 +1,47 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build a digest-pinned Hermes + AlloyDB Express container image and deploy to
-# Cloud Run Gen2 behind IAP (zero GCS FUSE, scale-to-zero AlloyDB Express).
+# Build a digest-pinned Hermes + AlloyDB Express image via Cloud Build,
+# execute VPC-private Cloud Run Jobs (admin schema migrate + live PG 18 smoke test),
+# and deploy Cloud Run Gen2 Service behind native Cloud Run IAP (zero GCS FUSE).
 #
 # Required env vars:
-#   PROJECT_ID        — GCP project ID
+#   PROJECT_ID        — GCP / Argolis project ID
 #   REGION            — GCP region (e.g. us-central1)
-#   VPC_NETWORK       — VPC network name
-#   VPC_SUBNET        — VPC subnet name
-#   CLUSTER_ID        — AlloyDB Express cluster ID (e.g. hermes-express)
-#   RUNTIME_SA_EMAIL  — Runtime Service Account email
+#   IAP_MEMBER        — Principal granted IAP + Cloud Run invoker (e.g. user:you@your-domain)
 #
 # Optional env vars:
-#   SERVICE_NAME      — Cloud Run service name (default: hermes-alloydb)
-#   AR_REPO           — Artifact Registry repo name (default: hermes-images)
-#   TENANT_PROFILE    — RLS tenant profile namespace (default: default)
-#   GCS_MEDIA_BUCKET  — Optional GCS bucket for >64 KB media offload (default: "")
-#   IAP_MEMBER        — Principal granted Cloud Run invoker + IAP access (e.g. user:you@company.com)
+#   VPC_NETWORK        — VPC network name (default: hermes-vpc)
+#   VPC_SUBNET         — VPC subnet name (default: hermes-subnet)
+#   CLUSTER_ID         — AlloyDB Express cluster ID (default: hermes-express)
+#   ADMIN_SA_EMAIL     — Admin migration SA email (default: sa-hermes-admin@${PROJECT_ID}.iam.gserviceaccount.com)
+#   RUNTIME_SA_EMAIL   — Runtime SA email (default: sa-hermes-runtime@${PROJECT_ID}.iam.gserviceaccount.com)
+#   SERVICE_NAME       — Cloud Run service name (default: hermes-alloydb)
+#   AR_REPO            — Artifact Registry repo name (default: hermes-images)
+#   WEBAPP_AUTH_SECRET — Secret Manager secret for Hermes non-loopback gate (default: hermes-webapp-auth)
+#   TENANT_PROFILE     — RLS tenant profile namespace (default: default)
+#   GCS_MEDIA_BUCKET   — Optional GCS bucket for >64 KB media offload (default: "")
+#   HERMES_BASE_IMAGE  — Upstream Hermes base image (default: nousresearch/hermes-agent:latest)
+#   SKIP_SMOKE_TEST    — Set to "true" to skip live smoke test job (default: "false")
 
 : "${PROJECT_ID:?Set PROJECT_ID}"
 : "${REGION:?Set REGION}"
-: "${VPC_NETWORK:?Set VPC_NETWORK}"
-: "${VPC_SUBNET:?Set VPC_SUBNET}"
-: "${CLUSTER_ID:?Set CLUSTER_ID}"
-: "${RUNTIME_SA_EMAIL:?Set RUNTIME_SA_EMAIL}"
+: "${IAP_MEMBER:?Set IAP_MEMBER (e.g. user:you@your-argolis-domain)}"
 
+VPC_NETWORK="${VPC_NETWORK:-hermes-vpc}"
+VPC_SUBNET="${VPC_SUBNET:-hermes-subnet}"
+CLUSTER_ID="${CLUSTER_ID:-hermes-express}"
+ADMIN_SA_EMAIL="${ADMIN_SA_EMAIL:-sa-hermes-admin@${PROJECT_ID}.iam.gserviceaccount.com}"
+RUNTIME_SA_EMAIL="${RUNTIME_SA_EMAIL:-sa-hermes-runtime@${PROJECT_ID}.iam.gserviceaccount.com}"
 SERVICE_NAME="${SERVICE_NAME:-hermes-alloydb}"
+MIGRATE_JOB_NAME="${SERVICE_NAME}-migrate"
+SMOKE_JOB_NAME="${SERVICE_NAME}-smoke"
 AR_REPO="${AR_REPO:-hermes-images}"
+WEBAPP_AUTH_SECRET="${WEBAPP_AUTH_SECRET:-hermes-webapp-auth}"
 TENANT_PROFILE="${TENANT_PROFILE:-default}"
 GCS_MEDIA_BUCKET="${GCS_MEDIA_BUCKET:-}"
+HERMES_BASE_IMAGE="${HERMES_BASE_IMAGE:-nousresearch/hermes-agent:latest}"
+SKIP_SMOKE_TEST="${SKIP_SMOKE_TEST:-false}"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 IMAGE_TAG="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/${SERVICE_NAME}:latest"
@@ -42,7 +54,7 @@ if ! gcloud artifacts repositories describe "${AR_REPO}" --location="${REGION}" 
     --project="${PROJECT_ID}"
 fi
 
-echo "==> 2. Building container image via Cloud Build..."
+echo "==> 2. Building container image via Cloud Build (CLOUD_LOGGING_ONLY)..."
 INSTALL_GCS_EXTRA="false"
 if [[ -n "${GCS_MEDIA_BUCKET}" ]]; then
   INSTALL_GCS_EXTRA="true"
@@ -51,47 +63,84 @@ fi
 gcloud builds submit "${REPO_ROOT}" \
   --project="${PROJECT_ID}" \
   --region="${REGION}" \
-  --tag="${IMAGE_TAG}" \
-  --file="${REPO_ROOT}/deploy/docker/Dockerfile" \
-  --build-arg="INSTALL_GCS_EXTRA=${INSTALL_GCS_EXTRA}"
+  --config="${REPO_ROOT}/deploy/cloud-run/cloudbuild.yaml" \
+  --substitutions="_IMAGE_TAG=${IMAGE_TAG},_HERMES_BASE_IMAGE=${HERMES_BASE_IMAGE},_INSTALL_GCS_EXTRA=${INSTALL_GCS_EXTRA}"
 
 echo "==> 3. Resolving immutable @sha256 digest..."
 DIGEST="$(gcloud artifacts docker images describe "${IMAGE_TAG}" --project="${PROJECT_ID}" --format='value(image_summary.digest)')"
 HERMES_IMAGE_DIGEST="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/${SERVICE_NAME}@${DIGEST}"
 echo "Pinned image: ${HERMES_IMAGE_DIGEST}"
 
+DB_ADMIN_ROLE="${ADMIN_SA_EMAIL%.gserviceaccount.com}"
+DB_ADMIN_ROLE_URLENC="${DB_ADMIN_ROLE//@/%40}"
 DB_RUNTIME_ROLE="${RUNTIME_SA_EMAIL%.gserviceaccount.com}"
 DB_RUNTIME_ROLE_URLENC="${DB_RUNTIME_ROLE//@/%40}"
 
-RENDERED_YAML="$(mktemp /tmp/hermes-service.XXXXXX.yaml)"
-trap 'rm -f "${RENDERED_YAML}"' EXIT
+TMP_DIR="$(mktemp -d /tmp/hermes-cr.XXXXXX)"
+trap 'rm -rf "${TMP_DIR}"' EXIT
 
-export SERVICE_NAME PROJECT_ID REGION VPC_NETWORK VPC_SUBNET CLUSTER_ID \
-       RUNTIME_SA_EMAIL DB_RUNTIME_ROLE_URLENC HERMES_IMAGE_DIGEST \
-       TENANT_PROFILE GCS_MEDIA_BUCKET
+export SERVICE_NAME MIGRATE_JOB_NAME SMOKE_JOB_NAME PROJECT_ID REGION \
+       VPC_NETWORK VPC_SUBNET CLUSTER_ID ADMIN_SA_EMAIL RUNTIME_SA_EMAIL \
+       DB_ADMIN_ROLE_URLENC DB_RUNTIME_ROLE DB_RUNTIME_ROLE_URLENC \
+       HERMES_IMAGE_DIGEST TENANT_PROFILE GCS_MEDIA_BUCKET WEBAPP_AUTH_SECRET
 
-envsubst < "${REPO_ROOT}/deploy/cloud-run/service.yaml" > "${RENDERED_YAML}"
+echo "==> 4. Deploying & executing VPC admin migration Cloud Run Job (${MIGRATE_JOB_NAME})..."
+envsubst < "${REPO_ROOT}/deploy/cloud-run/job-migrate.yaml" > "${TMP_DIR}/job-migrate.yaml"
+gcloud run jobs replace "${TMP_DIR}/job-migrate.yaml" \
+  --region="${REGION}" \
+  --project="${PROJECT_ID}"
+gcloud run jobs execute "${MIGRATE_JOB_NAME}" \
+  --region="${REGION}" \
+  --project="${PROJECT_ID}" \
+  --wait
 
-echo "==> 4. Deploying digest-pinned Cloud Run service (${SERVICE_NAME})..."
-gcloud run services replace "${RENDERED_YAML}" \
+if [[ "${SKIP_SMOKE_TEST}" != "true" ]]; then
+  echo "==> 5. Deploying & executing live PG 18 smoke test Cloud Run Job (${SMOKE_JOB_NAME})..."
+  envsubst < "${REPO_ROOT}/deploy/cloud-run/job-smoke.yaml" > "${TMP_DIR}/job-smoke.yaml"
+  gcloud run jobs replace "${TMP_DIR}/job-smoke.yaml" \
+    --region="${REGION}" \
+    --project="${PROJECT_ID}"
+  gcloud run jobs execute "${SMOKE_JOB_NAME}" \
+    --region="${REGION}" \
+    --project="${PROJECT_ID}" \
+    --wait
+fi
+
+echo "==> 6. Deploying digest-pinned Cloud Run Gen2 Service (${SERVICE_NAME}) behind native IAP..."
+envsubst < "${REPO_ROOT}/deploy/cloud-run/service.yaml" > "${TMP_DIR}/service.yaml"
+gcloud run services replace "${TMP_DIR}/service.yaml" \
   --region="${REGION}" \
   --project="${PROJECT_ID}"
 
-if [[ -n "${IAP_MEMBER:-}" ]]; then
-  echo "==> 5. Granting Cloud Run invoker + IAP access to ${IAP_MEMBER}..."
-  gcloud run services add-iam-policy-binding "${SERVICE_NAME}" \
-    --region="${REGION}" \
-    --project="${PROJECT_ID}" \
-    --member="${IAP_MEMBER}" \
-    --role="roles/run.invoker" >/dev/null
-  gcloud iap web add-iam-policy-binding \
-    --resource-type=cloud-run \
-    --service="${SERVICE_NAME}" \
-    --region="${REGION}" \
-    --project="${PROJECT_ID}" \
-    --member="${IAP_MEMBER}" \
-    --role="roles/iap.httpsResourceAccessor" >/dev/null
-fi
+echo "==> 7. Configuring Cloud Run IAP + Invoker IAM bindings..."
+PROJECT_NUMBER="$(gcloud projects describe "${PROJECT_ID}" --format='value(projectNumber)')"
+IAP_SA="service-${PROJECT_NUMBER}@gcp-sa-iap.iam.gserviceaccount.com"
+
+gcloud run services add-iam-policy-binding "${SERVICE_NAME}" \
+  --region="${REGION}" \
+  --project="${PROJECT_ID}" \
+  --member="serviceAccount:${IAP_SA}" \
+  --role="roles/run.invoker" >/dev/null
+
+gcloud run services add-iam-policy-binding "${SERVICE_NAME}" \
+  --region="${REGION}" \
+  --project="${PROJECT_ID}" \
+  --member="${IAP_MEMBER}" \
+  --role="roles/run.invoker" >/dev/null
+
+gcloud iap web add-iam-policy-binding \
+  --resource-type=cloud-run \
+  --service="${SERVICE_NAME}" \
+  --region="${REGION}" \
+  --project="${PROJECT_ID}" \
+  --member="${IAP_MEMBER}" \
+  --role="roles/iap.httpsResourceAccessor" >/dev/null
 
 SERVICE_URL="$(gcloud run services describe "${SERVICE_NAME}" --region="${REGION}" --project="${PROJECT_ID}" --format='value(status.url)')"
-echo "Deployed Hermes Agent on Cloud Run + AlloyDB Express: ${SERVICE_URL}"
+cat <<EOF
+
+Deployment complete!
+  Service URL (IAP-protected): ${SERVICE_URL}
+  Webapp Basic Auth user     : admin
+  Webapp Basic Auth password : gcloud secrets versions access latest --secret=${WEBAPP_AUTH_SECRET} --project=${PROJECT_ID}
+EOF

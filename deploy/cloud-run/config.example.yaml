@@ -1,12 +1,23 @@
 # Hermes Agent configuration tuned for:
-#   - Gemini 4 Neon on Google Vertex AI (IAM-authenticated, $0.15/M cached input)
+#   - Gemini 4 Neon on Google Vertex AI (IAM ADC on Cloud Run, global endpoint)
+#   - Prebuilt Hermes Webapp served by the Gateway on 0.0.0.0:8080 behind Cloud Run IAP
 #   - AlloyDB Express (PostgreSQL 18) Bitter-Lesson raw event ledger
 #   - Fail-closed API v2 pre-compress checkpoints (never lose raw evidence on compaction)
 
 model:
   provider: vertex
-  model: gemini-4-neon
-  vertex_location: global
+  default: google/gemini-4-neon
+
+vertex:
+  # Blank -> resolves automatically from Cloud Run / GCE metadata ADC
+  project_id: ""
+  # "global" is required for Gemini 3.x / Gemini 4 models on Vertex AI
+  region: global
+
+webapp:
+  enabled: true
+  host: 0.0.0.0
+  port: 8080
 
 memory:
   # Built-in bounded MEMORY.md / USER.md act as the frozen L0 hot cache

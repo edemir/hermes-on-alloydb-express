@@ -1,24 +1,39 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Zero-GCS Hermes Agent entrypoint for Cloud Run + AlloyDB Express.
-# - Hydrates small text config/memory/skills from AlloyDB Express into $HERMES_HOME once at boot.
-# - Runs ZERO background DB pollers so AlloyDB Express auto-pauses cleanly after 15m idle.
-# - Flushes updated text files back to AlloyDB Express on SIGTERM/SIGINT.
+# Zero-GCS Hermes Agent entrypoint for Cloud Run Gen2 + AlloyDB Express.
+# Modes:
+#   gateway (default) — Hydrates $HERMES_HOME once on boot, starts `hermes gateway run`
+#                       serving the prebuilt Webapp on 0.0.0.0:$PORT behind Cloud Run IAP,
+#                       and flushes text files back to AlloyDB Express on SIGTERM.
+#                       Runs ZERO background DB pollers so AlloyDB Express pauses after 15m idle.
+#   migrate           — Cloud Run Job mode (admin SA): applies 001_schema.sql + runtime role
+#                       CONNECTION LIMIT 120 + least-privilege DML GRANTs.
+#   smoke             — Cloud Run Job mode (runtime SA): runs live AlloyDB Express PG 18
+#                       integration tests (RLS, BM25/FTS/trgm RRF, v2 checkpoints, SQL guard).
 
 export HERMES_HOME="${HERMES_HOME:-/tmp/hermes}"
 mkdir -p "${HERMES_HOME}/memories" "${HERMES_HOME}/skills"
 
-APPLY_SCHEMA_FLAG=""
-if [[ "${HERMES_ALLOYDB_APPLY_SCHEMA_ON_BOOT:-false}" == "true" ]]; then
-  APPLY_SCHEMA_FLAG="--apply-schema"
+MODE="${1:-gateway}"
+shift || true
+
+if [[ "${MODE}" == "migrate" ]]; then
+  echo "[entrypoint] Running AlloyDB Express admin migration job..."
+  exec hermes-alloydb-bootstrap migrate-admin \
+    --hermes-home "${HERMES_HOME}" \
+    --runtime-role "${DB_RUNTIME_ROLE:?Set DB_RUNTIME_ROLE}" "$@"
+fi
+
+if [[ "${MODE}" == "smoke" ]]; then
+  echo "[entrypoint] Running live AlloyDB Express PG 18 smoke test job..."
+  exec python3 -m hermes_memory_alloydb.smoke_test "$@"
 fi
 
 if [[ -n "${HERMES_ALLOYDB_DSN:-${DATABASE_URL:-}}" ]]; then
   echo "[entrypoint] Hydrating ${HERMES_HOME} from AlloyDB Express..."
-  # shellcheck disable=SC2086
-  hermes-alloydb-bootstrap hydrate --hermes-home "${HERMES_HOME}" ${APPLY_SCHEMA_FLAG} || {
-    echo "[entrypoint] Warning: initial AlloyDB hydration failed; continuing with local defaults." >&2
+  hermes-alloydb-bootstrap hydrate --hermes-home "${HERMES_HOME}" || {
+    echo "[entrypoint] Warning: initial AlloyDB hydration failed; continuing with defaults." >&2
   }
 fi
 
@@ -43,15 +58,12 @@ flush_and_exit() {
 
 trap flush_and_exit SIGTERM SIGINT
 
-MODE="${1:-dashboard}"
-shift || true
-
 case "${MODE}" in
+  gateway)
+    hermes gateway run "$@" &
+    ;;
   dashboard)
     hermes dashboard --host 0.0.0.0 --port "${PORT:-8080}" "$@" &
-    ;;
-  gateway)
-    hermes gateway start "$@" &
     ;;
   *)
     exec "${MODE}" "$@"

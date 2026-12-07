@@ -1,0 +1,60 @@
+apiVersion: run.googleapis.com/v1
+kind: Job
+metadata:
+  name: ${SMOKE_JOB_NAME}
+  annotations:
+    run.googleapis.com/launch-stage: BETA
+spec:
+  template:
+    metadata:
+      annotations:
+        run.googleapis.com/execution-environment: gen2
+        run.googleapis.com/network-interfaces: '[{"network":"${VPC_NETWORK}","subnetwork":"${VPC_SUBNET}"}]'
+        run.googleapis.com/vpc-access-egress: private-ranges-only
+        run.googleapis.com/container-dependencies: '{"smoke":["alloydb-proxy"]}'
+    spec:
+      taskCount: 1
+      template:
+        spec:
+          maxRetries: 0
+          timeoutSeconds: 300
+          serviceAccountName: "${RUNTIME_SA_EMAIL}"
+          containers:
+            - name: smoke
+              image: "${HERMES_IMAGE_DIGEST}"
+              args: ["smoke"]
+              env:
+                - name: HERMES_HOME
+                  value: "/tmp/hermes"
+                - name: HERMES_ALLOYDB_DSN
+                  value: "postgresql://${DB_RUNTIME_ROLE_URLENC}@127.0.0.1:5432/postgres?connect_timeout=35"
+                - name: VIBE_DB_POOL_MIN
+                  value: "0"
+                - name: VIBE_DB_POOL_MAX
+                  value: "4"
+              resources:
+                limits:
+                  cpu: "1"
+                  memory: 512Mi
+
+            - name: alloydb-proxy
+              image: gcr.io/alloydb-connectors/alloydb-auth-proxy:latest
+              args:
+                - "projects/${PROJECT_ID}/locations/${REGION}/clusters/${CLUSTER_ID}/instances/primary"
+                - "--psc"
+                - "--auto-iam-authn"
+                - "--address=127.0.0.1"
+                - "--port=5432"
+                - "--health-check"
+                - "--http-address=0.0.0.0"
+                - "--http-port=9090"
+              resources:
+                limits:
+                  cpu: "1"
+                  memory: 512Mi
+              startupProbe:
+                httpGet:
+                  path: /startup
+                  port: 9090
+                periodSeconds: 2
+                failureThreshold: 20

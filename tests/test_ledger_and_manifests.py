@@ -76,15 +76,46 @@ class TestSQLAndDeployInvariants(unittest.TestCase):
         self.assertIn("--http-address=0.0.0.0", manifest)
         self.assertIn("--http-port=9090", manifest)
         self.assertIn("path: /startup", manifest)
+        self.assertIn("HERMES_DASHBOARD_BASIC_AUTH_PASSWORD", manifest)
+        self.assertIn("secretKeyRef:", manifest)
         # Zero GCS FUSE volume mounts
         self.assertNotIn("gcsfuse", manifest.lower())
         self.assertNotIn("csi:", manifest.lower())
+
+    def test_cloudbuild_and_cloud_run_jobs_meet_argolis_invariants(self) -> None:
+        cb = (REPO_ROOT / "deploy" / "cloud-run" / "cloudbuild.yaml").read_text(encoding="utf-8")
+        self.assertIn("CLOUD_LOGGING_ONLY", cb)
+        self.assertIn("deploy/docker/Dockerfile", cb)
+
+        mig = (REPO_ROOT / "deploy" / "cloud-run" / "job-migrate.yaml").read_text(encoding="utf-8")
+        self.assertIn('serviceAccountName: "${ADMIN_SA_EMAIL}"', mig)
+        self.assertIn('args: ["migrate"]', mig)
+        self.assertIn("--psc", mig)
+        self.assertIn("--auto-iam-authn", mig)
+
+        smoke = (REPO_ROOT / "deploy" / "cloud-run" / "job-smoke.yaml").read_text(encoding="utf-8")
+        self.assertIn('serviceAccountName: "${RUNTIME_SA_EMAIL}"', smoke)
+        self.assertIn('args: ["smoke"]', smoke)
+        self.assertIn("--psc", smoke)
+        self.assertIn("--auto-iam-authn", smoke)
+
+    def test_hermes_config_matches_vertex_gemini4_and_webapp_schema(self) -> None:
+        cfg_text = (REPO_ROOT / "deploy" / "cloud-run" / "config.example.yaml").read_text(encoding="utf-8")
+        self.assertIn("provider: vertex", cfg_text)
+        self.assertIn("default: google/gemini-4-neon", cfg_text)
+        self.assertIn("region: global", cfg_text)
+        self.assertIn("webapp:", cfg_text)
+        self.assertIn("host: 0.0.0.0", cfg_text)
+        self.assertIn("provider: alloydb", cfg_text)
+        self.assertIn("checkpoint_required: true", cfg_text)
 
     def test_entrypoint_has_no_background_db_polling_timer(self) -> None:
         ep = (REPO_ROOT / "deploy" / "docker" / "entrypoint.sh").read_text(encoding="utf-8")
         self.assertNotRegex(ep, r"while\s+true.*sleep")
         self.assertIn("hermes-alloydb-bootstrap hydrate", ep)
         self.assertIn("hermes-alloydb-bootstrap flush", ep)
+        self.assertIn("hermes-alloydb-bootstrap migrate-admin", ep)
+        self.assertIn("hermes_memory_alloydb.smoke_test", ep)
 
 
 if __name__ == "__main__":

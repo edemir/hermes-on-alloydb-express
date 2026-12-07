@@ -1,14 +1,11 @@
-"""Zero-GCS container boot & shutdown helper for Cloud Run deployments.
-
-Replaces the GCS FUSE + 5-second SQLite sync loop with clean AlloyDB Express
-boot hydration (`hydrate`) and graceful shutdown flush (`flush`).
-"""
+"""Zero-GCS container boot, shutdown, and admin migration helper for Cloud Run."""
 
 from __future__ import annotations
 
 import argparse
 import logging
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -18,8 +15,67 @@ from .ledger import AlloyDBLedger
 
 logger = logging.getLogger(__name__)
 
+_SAFE_ROLE_RE = re.compile(r"^[A-Za-z0-9._@-]{3,128}$")
 
-def run_bootstrap(action: str, hermes_home: Path, *, apply_schema: bool = False) -> int:
+RUNTIME_TABLES = (
+    "hermes_sessions",
+    "hermes_events",
+    "hermes_checkpoints",
+    "hermes_memory_entries",
+    "hermes_agent_files",
+    "hermes_media_objects",
+)
+
+
+def _quote_ident(ident: str) -> str:
+    return '"' + ident.replace('"', '""') + '"'
+
+
+def run_admin_migrate(
+    pool: AlloyDBPool,
+    ledger: AlloyDBLedger,
+    *,
+    runtime_role: str,
+    connection_limit: int = 120,
+    with_accelerators: bool = False,
+) -> None:
+    """Apply PG 18 schema, cap runtime role connections (<200 Express limit), and grant DML."""
+    if not _SAFE_ROLE_RE.match(runtime_role):
+        raise ValueError(f"Invalid AlloyDB runtime role identifier: {runtime_role!r}")
+
+    sql_dir = Path(__file__).resolve().parents[2] / "sql"
+    ledger.apply_sql_file(sql_dir / "001_schema.sql")
+    logger.info("Applied 001_schema.sql.")
+
+    if with_accelerators:
+        ledger.apply_sql_file(sql_dir / "002_optional_scann_and_bm25.sql")
+        logger.info("Applied 002_optional_scann_and_bm25.sql (cardinality-gated).")
+
+    quoted_role = _quote_ident(runtime_role)
+    clamped_limit = max(10, min(int(connection_limit), 150))
+
+    with pool.transaction(ledger.tenant_profile) as cur:
+        cur.execute(f"ALTER ROLE {quoted_role} CONNECTION LIMIT {clamped_limit}")
+        cur.execute(f"GRANT USAGE ON SCHEMA public TO {quoted_role}")
+        for tbl in RUNTIME_TABLES:
+            cur.execute(f"GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.{tbl} TO {quoted_role}")
+
+    logger.info(
+        "Configured role %s (CONNECTION LIMIT %d + least-privilege DML grants on %d tables).",
+        runtime_role,
+        clamped_limit,
+        len(RUNTIME_TABLES),
+    )
+
+
+def run_bootstrap(
+    action: str,
+    hermes_home: Path,
+    *,
+    apply_schema: bool = False,
+    runtime_role: str | None = None,
+    with_accelerators: bool = False,
+) -> int:
     cfg = AlloyDBConfig.resolve(hermes_home=hermes_home)
     if cfg is None:
         logger.error("HERMES_ALLOYDB_DSN / DATABASE_URL is not set; skipping %s.", action)
@@ -28,6 +84,18 @@ def run_bootstrap(action: str, hermes_home: Path, *, apply_schema: bool = False)
     pool = AlloyDBPool(cfg)
     ledger = AlloyDBLedger(pool)
     try:
+        if action == "migrate-admin":
+            if not runtime_role:
+                logger.error("--runtime-role is required for migrate-admin.")
+                return 2
+            run_admin_migrate(
+                pool,
+                ledger,
+                runtime_role=runtime_role,
+                with_accelerators=with_accelerators,
+            )
+            return 0
+
         if apply_schema:
             sql_file = Path(__file__).resolve().parents[2] / "sql" / "001_schema.sql"
             if sql_file.is_file():
@@ -51,8 +119,8 @@ def run_bootstrap(action: str, hermes_home: Path, *, apply_schema: bool = False)
 
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="[hermes-alloydb] %(levelname)s %(message)s")
-    parser = argparse.ArgumentParser(description="Zero-GCS HERMES_HOME boot/shutdown sync via AlloyDB Express")
-    parser.add_argument("action", choices=["hydrate", "flush"])
+    parser = argparse.ArgumentParser(description="Zero-GCS HERMES_HOME boot/shutdown/migrate helper via AlloyDB Express")
+    parser.add_argument("action", choices=["hydrate", "flush", "migrate-admin"])
     parser.add_argument(
         "--hermes-home",
         default=os.environ.get("HERMES_HOME", "/tmp/hermes"),
@@ -61,10 +129,26 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--apply-schema",
         action="store_true",
-        help="Apply idempotent 001_schema.sql before hydrating (first boot / Cloud Run init)",
+        help="Apply idempotent 001_schema.sql before hydrating",
+    )
+    parser.add_argument(
+        "--runtime-role",
+        default=os.environ.get("DB_RUNTIME_ROLE"),
+        help="IAM database role to configure in migrate-admin (CONNECTION LIMIT 120 + DML grants)",
+    )
+    parser.add_argument(
+        "--with-accelerators",
+        action="store_true",
+        help="Also apply cardinality-gated 002_optional_scann_and_bm25.sql in migrate-admin",
     )
     args = parser.parse_args(argv)
-    return run_bootstrap(args.action, Path(args.hermes_home), apply_schema=args.apply_schema)
+    return run_bootstrap(
+        args.action,
+        Path(args.hermes_home),
+        apply_schema=args.apply_schema,
+        runtime_role=args.runtime_role,
+        with_accelerators=args.with_accelerators,
+    )
 
 
 if __name__ == "__main__":

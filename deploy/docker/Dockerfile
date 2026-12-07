@@ -1,21 +1,21 @@
 # Zero-GCS Hermes Agent + AlloyDB Express Memory Provider image
-FROM python:3.12-slim
+# Layers on the official Nous Research Hermes Agent image so the prebuilt
+# Webapp frontend and managed runtime are included out of the box.
+ARG HERMES_BASE_IMAGE="nousresearch/hermes-agent:latest"
+FROM ${HERMES_BASE_IMAGE}
 
-ARG HERMES_AGENT_REF="main"
 ARG INSTALL_GCS_EXTRA="false"
+
+USER root
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     HERMES_HOME=/tmp/hermes \
     PORT=8080
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends git curl ca-certificates tini \
-    && rm -rf /var/lib/apt/lists/*
-
 WORKDIR /opt/hermes-alloydb
 
-# Copy plugin source + SQL migrations + default config
+# Copy plugin source, SQL migrations, default config, and entrypoint
 COPY pyproject.toml plugin.yaml README.md ./
 COPY sql ./sql
 COPY src ./src
@@ -23,22 +23,21 @@ COPY deploy/cloud-run/config.example.yaml /opt/hermes-alloydb/default-config.yam
 COPY deploy/docker/entrypoint.sh /usr/local/bin/hermes-entrypoint.sh
 RUN chmod +x /usr/local/bin/hermes-entrypoint.sh
 
-# Install Hermes Agent + hermes-memory-alloydb plugin (zero-GCS by default)
-RUN pip install --no-cache-dir --upgrade pip \
+# Install hermes-memory-alloydb + google-auth (required for Vertex AI ADC with
+# allow_lazy_installs: false) into Hermes's active Python environment.
+RUN PY_BIN="$(command -v python3 || echo /usr/local/bin/python3)" \
+    && if [ -x /opt/hermes/venv/bin/python ]; then PY_BIN="/opt/hermes/venv/bin/python"; fi \
+    && if [ -x /opt/hermes/hermes-agent/venv/bin/python ]; then PY_BIN="/opt/hermes/hermes-agent/venv/bin/python"; fi \
     && if [ "$INSTALL_GCS_EXTRA" = "true" ]; then \
-         pip install --no-cache-dir ".[gcs]"; \
+         "$PY_BIN" -m pip install --no-cache-dir ".[gcs]" "google-auth>=2.35.0"; \
        else \
-         pip install --no-cache-dir "."; \
+         "$PY_BIN" -m pip install --no-cache-dir "." "google-auth>=2.35.0"; \
        fi \
-    && pip install --no-cache-dir "git+https://github.com/NousResearch/hermes-agent.git@${HERMES_AGENT_REF}" || true
-
-# Non-root runtime user
-RUN useradd -m -u 10001 hermes \
     && mkdir -p /tmp/hermes \
-    && chown -R hermes:hermes /tmp/hermes /opt/hermes-alloydb
+    && chown -R 10000:10000 /tmp/hermes /opt/hermes-alloydb 2>/dev/null || chmod -R 777 /tmp/hermes
 
-USER hermes
+USER 10000
 EXPOSE 8080
 
-ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/hermes-entrypoint.sh"]
-CMD ["dashboard"]
+ENTRYPOINT ["/usr/local/bin/hermes-entrypoint.sh"]
+CMD ["gateway"]

@@ -1,0 +1,24 @@
+# Argolis-friendly Cloud Build config (CLOUD_LOGGING_ONLY — no legacy default bucket needed)
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - -f
+      - deploy/docker/Dockerfile
+      - --build-arg
+      - HERMES_BASE_IMAGE=${_HERMES_BASE_IMAGE}
+      - --build-arg
+      - INSTALL_GCS_EXTRA=${_INSTALL_GCS_EXTRA}
+      - -t
+      - ${_IMAGE_TAG}
+      - .
+
+images:
+  - ${_IMAGE_TAG}
+
+substitutions:
+  _HERMES_BASE_IMAGE: nousresearch/hermes-agent:latest
+  _INSTALL_GCS_EXTRA: "false"
+
+options:
+  logging: CLOUD_LOGGING_ONLY
