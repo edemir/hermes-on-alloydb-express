@@ -33,9 +33,9 @@ END $$;
 
 DO $$
 BEGIN
-    CREATE EXTENSION IF NOT EXISTS google_ml_integration;
+    CREATE EXTENSION IF NOT EXISTS google_ml_integration CASCADE;
 EXCEPTION WHEN OTHERS THEN
-    RAISE NOTICE 'google_ml_integration extension not installed; in-DB google_ml.embedding disabled: %', SQLERRM;
+    RAISE NOTICE 'google_ml_integration extension not installed; in-DB embedding() disabled: %', SQLERRM;
 END $$;
 
 -- ============================================================================
@@ -97,15 +97,29 @@ CREATE TABLE IF NOT EXISTS hermes_events (
     UNIQUE (session_id, seq_no)
 );
 
--- Add nullable `embedding vector(768)` column if `vector` extension is present.
+-- Add nullable `embedding vector(3072)` column (native dimension of `gemini-embedding-001`)
+-- if `vector` extension is present, and idempotently upgrade legacy `vector(768)` columns.
 DO $$
+DECLARE
+    col_type TEXT;
 BEGIN
     IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector') THEN
-        IF NOT EXISTS (
-            SELECT 1 FROM information_schema.columns
-             WHERE table_name = 'hermes_events' AND column_name = 'embedding'
-        ) THEN
-            ALTER TABLE hermes_events ADD COLUMN embedding vector(768);
+        SELECT format_type(a.atttypid, a.atttypmod) INTO col_type
+          FROM pg_attribute a
+          JOIN pg_class c ON c.oid = a.attrelid
+          JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = 'public'
+           AND c.relname = 'hermes_events'
+           AND a.attname = 'embedding'
+           AND NOT a.attisdropped;
+
+        IF col_type IS NULL THEN
+            ALTER TABLE hermes_events ADD COLUMN embedding vector(3072);
+        ELSIF col_type <> 'vector(3072)' THEN
+            DROP INDEX IF EXISTS idx_hermes_events_scann;
+            ALTER TABLE hermes_events
+                ALTER COLUMN embedding TYPE vector(3072) USING NULL;
+            RAISE NOTICE 'Upgraded hermes_events.embedding from % to vector(3072) for gemini-embedding-001.', col_type;
         END IF;
     END IF;
 END $$;

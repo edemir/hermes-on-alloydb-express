@@ -78,7 +78,7 @@ def _handle_command(args: argparse.Namespace) -> None:
             print(json.dumps(result, indent=2, ensure_ascii=False))
         elif sub == "backfill-embeddings":
             count = ledger.backfill_missing_embeddings(limit=args.limit)
-            print(f"Backfilled vector(768) embeddings for {count} event(s) in AlloyDB Express.")
+            print(f"Backfilled vector(3072) embeddings for {count} event(s) in AlloyDB Express.")
         else:
             print("Usage: hermes alloydb <status|migrate|hydrate|sync-files|sql|backfill-embeddings>")
     finally:
@@ -106,7 +106,7 @@ def register_cli(subparser: argparse.ArgumentParser) -> None:
     sql_p.add_argument("query", help="Read-only SELECT or WITH query")
     sql_p.add_argument("--max-rows", type=int, default=100)
 
-    bf_p = subs.add_parser("backfill-embeddings", help="Compute vector(768) embeddings for older events via google_ml.embedding")
+    bf_p = subs.add_parser("backfill-embeddings", help="Compute vector(3072) embeddings for older events via public.embedding()")
     bf_p.add_argument("--limit", type=int, default=200, help="Max events to backfill per invocation")
 
     subparser.set_defaults(func=_handle_command)

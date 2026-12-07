@@ -223,6 +223,7 @@ class AlloyDBLedger:
             return 0
 
         inserted = 0
+        embedded = 0
         with self._pool.transaction() as cur:
             # Ensure session row exists even if sync_turn fires before explicit session upsert.
             label = sanitize_ltree_label(session_id)
@@ -328,7 +329,8 @@ class AlloyDBLedger:
                     inserted += 1
                     self._record_media_objects(cur, session_id=session_id, event_id=event_id, records=media_records)
                     if self._config.enable_embeddings and text.strip():
-                        self._try_embed_event(cur, event_id=event_id)
+                        if self._try_embed_event(cur, event_id=event_id):
+                            embedded += 1
 
             if inserted > 0:
                 cur.execute(
@@ -344,20 +346,29 @@ class AlloyDBLedger:
                     (session_id, session_id),
                 )
 
+        if inserted > 0:
+            logger.info(
+                "[alloydb-sync] session=%s events=%d embedded=%d model=%s",
+                session_id,
+                inserted,
+                embedded,
+                self._config.embedding_model if self._config.enable_embeddings else "disabled",
+            )
         return inserted
 
     def _try_embed_event(self, cur: Any, *, event_id: str) -> bool:
-        """Compute and store vector(768) embedding via AlloyDB google_ml.embedding inside a SAVEPOINT.
+        """Compute and store embedding via AlloyDB `public.embedding()` inside a SAVEPOINT.
 
-        Non-fatal: if `google_ml_integration` or Vertex AI embedding quota is unavailable,
-        rolls back only the savepoint so verbatim raw event persistence is never lost.
+        Uses `public.embedding(model_id, content)::vector` (no manual endpoint registration
+        required; matches `gemini-embedding-001`'s native 3072-d vector column).
+        Non-fatal: rolls back only the savepoint on error so raw event persistence never fails.
         """
         try:
             cur.execute("SAVEPOINT hermes_embed_sp")
             cur.execute(
                 """
                 UPDATE hermes_events
-                   SET embedding = google_ml.embedding(%s, left(content, 8000))::vector(768)
+                   SET embedding = public.embedding(%s, left(content, 8000))::vector
                  WHERE event_id = %s
                    AND embedding IS NULL
                    AND length(trim(content)) > 0
@@ -372,11 +383,11 @@ class AlloyDBLedger:
                 cur.execute("RELEASE SAVEPOINT hermes_embed_sp")
             except Exception:
                 pass
-            logger.debug("In-DB google_ml.embedding skipped for event %s: %s", event_id, exc)
+            logger.warning("[alloydb-embed] In-DB embedding skipped for event %s: %s", event_id, exc)
             return False
 
     def backfill_missing_embeddings(self, *, limit: int = 200) -> int:
-        """Backfill NULL vector(768) embeddings on existing `hermes_events` rows via AlloyDB google_ml."""
+        """Backfill NULL embeddings on existing `hermes_events` rows via AlloyDB `public.embedding()`."""
         clamped = max(1, min(int(limit), 2000))
         with self._pool.transaction() as cur:
             cur.execute(
@@ -390,7 +401,7 @@ class AlloyDBLedger:
                      LIMIT %s
                 )
                 UPDATE hermes_events e
-                   SET embedding = google_ml.embedding(%s, left(e.content, 8000))::vector(768)
+                   SET embedding = public.embedding(%s, left(e.content, 8000))::vector
                   FROM target t
                  WHERE e.event_id = t.event_id
                 RETURNING e.event_id
@@ -861,7 +872,7 @@ class AlloyDBLedger:
             ctes.append(
                 f"""
                 qvec AS MATERIALIZED (
-                    SELECT google_ml.embedding(%(embed_model)s, %(query)s)::vector(768) AS vec
+                    SELECT public.embedding(%(embed_model)s, %(query)s)::vector AS vec
                 ),
                 sem AS (
                     SELECT event_id,

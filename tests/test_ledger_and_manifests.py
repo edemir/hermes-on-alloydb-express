@@ -42,9 +42,11 @@ class TestSQLAndDeployInvariants(unittest.TestCase):
         # Must NOT attach ScaNN, HNSW, or BM25 indexes on empty/small (<2,000 rows) base schema
         self.assertNotRegex(ddl_no_comments, r"(?i)CREATE\s+INDEX.*\bUSING\s+(scann|hnsw|bm25)\b")
 
-        # Must cap text files at <= 64 KB and forbid BYTEA columns
+        # Must cap text files at <= 64 KB, forbid BYTEA columns, and use vector(3072) for gemini-embedding-001
         self.assertIn("byte_size <= 65536", ddl_no_comments)
         self.assertNotRegex(ddl_no_comments, r"(?i)\bBYTEA\b")
+        self.assertIn("vector(3072)", ddl_no_comments)
+        self.assertIn("google_ml_integration CASCADE", ddl_no_comments)
 
     def test_accelerator_sql_is_cardinality_gated_and_safe(self) -> None:
         acc = (REPO_ROOT / "src" / "hermes_memory_alloydb" / "sql" / "002_optional_scann_and_bm25.sql").read_text(encoding="utf-8")
@@ -65,7 +67,8 @@ class TestSQLAndDeployInvariants(unittest.TestCase):
         self.assertIn("(content <@> %(query)s) < 0", sql)
         self.assertIn("ORDER BY (content <@> %(query)s) ASC", sql)
         self.assertNotRegex(sql, r"<@>[^\n]*DESC")
-        self.assertIn("google_ml.embedding(", sql)
+        self.assertIn("public.embedding(", sql)
+        self.assertNotIn("::vector(768)", sql)
         self.assertIn("fts_rank", sql)
         self.assertIn("trgm_rank", sql)
         self.assertIn("bm25_rank", sql)

@@ -569,7 +569,7 @@ class TestAlloyDBMemoryProvider(unittest.TestCase):
     def test_in_db_embedding_savepoint_and_nonfatal_rollback(self) -> None:
         class EmbedCursor(FakeCursor):
             def execute(self, sql: str, params: Any = None) -> None:
-                if getattr(self._pool, "fail_embed", False) and "google_ml.embedding" in sql:
+                if getattr(self._pool, "fail_embed", False) and "public.embedding" in sql:
                     self._pool.executed.append((sql.strip(), params))
                     raise RuntimeError("vertex quota exceeded")
                 super().execute(sql, params)
@@ -587,31 +587,35 @@ class TestAlloyDBMemoryProvider(unittest.TestCase):
             def connection(self) -> Iterator[FakeConn]:
                 yield EmbedConn(self)
 
-        # 1. Happy path: SAVEPOINT + google_ml.embedding UPDATE + RELEASE SAVEPOINT
+        # 1. Happy path: SAVEPOINT + public.embedding UPDATE + RELEASE SAVEPOINT
         ok_pool = EmbedPool(fail_embed=False)
         prov_ok = self._make_provider(ok_pool)
         with tempfile.TemporaryDirectory() as tmpdir:
             Path(tmpdir, "alloydb.json").write_text(json.dumps({"enable_embeddings": True}), encoding="utf-8")
             prov_ok.initialize("sess-emb", hermes_home=tmpdir)
-            prov_ok.sync_turn("I drink oat milk cortados", "Noted!", session_id="sess-emb")
+            with self.assertLogs("hermes_memory_alloydb.ledger", level="INFO") as sync_logs:
+                prov_ok.sync_turn("I drink oat milk cortados", "Noted!", session_id="sess-emb")
 
         sqls_ok = [s for s, _ in ok_pool.executed]
         self.assertEqual(len(ok_pool.events), 2)
         self.assertTrue(any("SAVEPOINT hermes_embed_sp" in s for s in sqls_ok))
-        self.assertTrue(any("google_ml.embedding(%s, left(content, 8000))::vector(768)" in s for s in sqls_ok))
+        self.assertTrue(any("public.embedding(%s, left(content, 8000))::vector" in s for s in sqls_ok))
         self.assertTrue(any("RELEASE SAVEPOINT hermes_embed_sp" in s for s in sqls_ok))
+        self.assertTrue(any("[alloydb-sync]" in line and "embedded=2" in line for line in sync_logs.output))
 
-        # 2. Failure path: ROLLBACK TO SAVEPOINT keeps raw verbatim events intact
+        # 2. Failure path: ROLLBACK TO SAVEPOINT keeps raw verbatim events intact and logs WARNING
         fail_pool = EmbedPool(fail_embed=True)
         prov_fail = self._make_provider(fail_pool)
         with tempfile.TemporaryDirectory() as tmpdir:
             Path(tmpdir, "alloydb.json").write_text(json.dumps({"enable_embeddings": True}), encoding="utf-8")
             prov_fail.initialize("sess-emb-fail", hermes_home=tmpdir)
-            prov_fail.sync_turn("Raw event survives", "Ack", session_id="sess-emb-fail")
+            with self.assertLogs("hermes_memory_alloydb.ledger", level="WARNING") as warn_logs:
+                prov_fail.sync_turn("Raw event survives", "Ack", session_id="sess-emb-fail")
 
         sqls_fail = [s for s, _ in fail_pool.executed]
         self.assertEqual(len(fail_pool.events), 2)
         self.assertTrue(any("ROLLBACK TO SAVEPOINT hermes_embed_sp" in s for s in sqls_fail))
+        self.assertTrue(any("[alloydb-embed]" in line for line in warn_logs.output))
 
 
 if __name__ == "__main__":
