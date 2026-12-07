@@ -65,8 +65,11 @@ def _handle_command(args: argparse.Namespace) -> None:
                 ledger.apply_sql_file(sql_dir / "002_optional_scann_and_bm25.sql")
                 print("Applied 002_optional_scann_and_bm25.sql (cardinality-gated).")
         elif sub == "hydrate":
+            from .bootstrap_home import hydrate_sqlite_cache_from_db
+
             count = ledger.hydrate_agent_files_from_db(home)
-            print(f"Hydrated {count} file(s) into {home} from AlloyDB Express.")
+            s_cnt, m_cnt = hydrate_sqlite_cache_from_db(ledger, home)
+            print(f"Hydrated {count} file(s), {s_cnt} session(s), and {m_cnt} message(s) into {home} from AlloyDB Express.")
         elif sub == "sync-files":
             count = ledger.sync_agent_files_to_db(home)
             print(f"Synced {count} text file(s) from {home} into AlloyDB Express.")

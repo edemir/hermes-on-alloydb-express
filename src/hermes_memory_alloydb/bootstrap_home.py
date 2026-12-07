@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import logging
 import os
 import re
+import sqlite3
 import sys
 from pathlib import Path
+from typing import Any, Callable
 
 from .config import AlloyDBConfig
 from .db import AlloyDBPool
@@ -26,9 +29,33 @@ RUNTIME_TABLES = (
     "hermes_media_objects",
 )
 
+_CHAT_ROLES = frozenset({"user", "assistant", "tool", "system"})
+
 
 def _quote_ident(ident: str) -> str:
     return '"' + ident.replace('"', '""') + '"'
+
+
+def _iso_to_epoch(value: Any) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, dt.datetime):
+        return value.timestamp()
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        try:
+            iso = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+            parsed = dt.datetime.fromisoformat(iso)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=dt.timezone.utc)
+            return parsed.timestamp()
+        except Exception:
+            return None
+    return None
 
 
 def find_sql_dir() -> Path:
@@ -46,6 +73,139 @@ def find_sql_dir() -> Path:
     raise FileNotFoundError(
         "Could not locate 001_schema.sql. Set HERMES_ALLOYDB_SQL_DIR or run from the repository root."
     )
+
+
+def hydrate_sqlite_cache_from_db(
+    ledger: AlloyDBLedger,
+    hermes_home: str | Path,
+    *,
+    max_sessions: int = 200,
+    store_opener: Callable[[Path], tuple[Any, Any, Any]] | None = None,
+) -> tuple[int, int]:
+    """Rebuild Hermes's disposable local `state.db` UI cache from AlloyDB Express.
+
+    AlloyDB Express (`hermes_sessions` + `hermes_events`) is the single canonical
+    source of truth. On Cloud Run cold boot (before `hermes gateway run` starts),
+    this hydrates `/tmp/hermes/state.db` via Hermes's own `persistence_assembly`
+    API so the Webapp's left-hand chat-history sidebar and clickable sessions
+    survive every scale-to-zero recycle with zero binary SQLite syncing.
+
+    Returns `(hydrated_sessions, hydrated_messages)`.
+    """
+    home = Path(hermes_home).resolve()
+    home.mkdir(parents=True, exist_ok=True)
+
+    sessions, events_by_session = ledger.export_sessions_and_events(max_sessions=max_sessions)
+    if not sessions:
+        return 0, 0
+
+    if store_opener is not None:
+        store, new_session_cls, new_message_cls = store_opener(home)
+    else:
+        hermes_app_root = Path("/opt/hermes")
+        if hermes_app_root.is_dir() and str(hermes_app_root) not in sys.path:
+            sys.path.insert(0, str(hermes_app_root))
+        try:
+            from persistence.conversation.messages import NewMessage  # type: ignore[import-not-found]
+            from persistence.conversation.sessions import NewSession  # type: ignore[import-not-found]
+            from persistence_assembly import open_persistence, profile_scope  # type: ignore[import-not-found]
+        except Exception as exc:
+            logger.info("Skipping local state.db UI cache hydration (Hermes persistence module unavailable: %s).", exc)
+            return 0, 0
+        store = open_persistence(profile_scope(home=home))
+        new_session_cls = NewSession
+        new_message_cls = NewMessage
+
+    hydrated_sessions = 0
+    hydrated_messages = 0
+    known_ids: set[str] = set()
+    started_at_updates: list[tuple[float, str]] = []
+
+    try:
+        for sess in sessions:
+            sid = str(sess["session_id"])
+            existing = None
+            try:
+                existing = store.sessions.get(sid)
+            except Exception:
+                existing = None
+
+            if existing is not None and int(getattr(existing, "message_count", 0) or 0) > 0:
+                known_ids.add(sid)
+                continue
+
+            parent_id = sess.get("parent_session_id")
+            if parent_id and str(parent_id) not in known_ids:
+                parent_id = None
+
+            spec = new_session_cls(
+                session_id=sid,
+                source=str(sess.get("platform") or "desktop"),
+                model=sess.get("model"),
+                cwd=sess.get("cwd"),
+                parent_session_id=str(parent_id) if parent_id else None,
+                session_key=sess.get("gateway_session_key"),
+                user_id=sess.get("user_id"),
+                display_name=sess.get("user_name"),
+            )
+            store.sessions.create(spec)
+            known_ids.add(sid)
+            hydrated_sessions += 1
+
+            title = sess.get("title")
+            if title:
+                try:
+                    store.sessions.set_title(sid, str(title))
+                except Exception as exc:
+                    logger.debug("Ignoring title restore conflict for %s: %s", sid, exc)
+
+            started_ts = _iso_to_epoch(sess.get("started_at"))
+            if started_ts is not None:
+                started_at_updates.append((started_ts, sid))
+
+            raw_events = events_by_session.get(sid) or []
+            msg_batch: list[Any] = []
+            for ev in raw_events:
+                role = str(ev.get("role") or "").lower()
+                if role not in _CHAT_ROLES:
+                    continue
+                tcalls = ev.get("tool_calls")
+                tcalls_tuple = tuple(tcalls) if isinstance(tcalls, list) else ()
+                msg_batch.append(
+                    new_message_cls(
+                        role=role,
+                        content=str(ev.get("content") or ""),
+                        timestamp=_iso_to_epoch(ev.get("created_at")),
+                        tool_calls=tcalls_tuple,
+                        tool_name=ev.get("tool_name"),
+                        tool_call_id=ev.get("tool_call_id"),
+                    )
+                )
+
+            if msg_batch:
+                store.messages.append_batch(sid, msg_batch)
+                hydrated_messages += len(msg_batch)
+    finally:
+        try:
+            store.close()
+        except Exception as exc:
+            logger.debug("Ignoring persistence store close error: %s", exc)
+
+    # Preserve original chronological `started_at` timestamps in SQLite so the
+    # Webapp sidebar sorts historical sessions by true age rather than boot time.
+    state_db_path = home / "state.db"
+    if started_at_updates and state_db_path.is_file():
+        try:
+            with sqlite3.connect(str(state_db_path), timeout=5.0) as conn:
+                conn.executemany(
+                    "UPDATE sessions SET started_at = ? WHERE id = ?",
+                    started_at_updates,
+                )
+                conn.commit()
+        except Exception as exc:
+            logger.debug("Could not preserve started_at timestamps in state.db: %s", exc)
+
+    return hydrated_sessions, hydrated_messages
 
 
 def run_admin_migrate(
@@ -130,6 +290,12 @@ def run_bootstrap(
         if action == "hydrate":
             n = ledger.hydrate_agent_files_from_db(hermes_home)
             logger.info("Hydrated %d text file(s) from AlloyDB Express into %s.", n, hermes_home)
+            s_cnt, m_cnt = hydrate_sqlite_cache_from_db(ledger, hermes_home)
+            logger.info(
+                "Hydrated %d session(s) and %d message(s) into local state.db UI cache.",
+                s_cnt,
+                m_cnt,
+            )
         elif action == "flush":
             n = ledger.sync_agent_files_to_db(hermes_home)
             logger.info("Flushed %d text file(s) from %s to AlloyDB Express.", n, hermes_home)

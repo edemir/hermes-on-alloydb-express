@@ -617,6 +617,62 @@ class AlloyDBLedger:
 
         return hydrated
 
+    def export_sessions_and_events(
+        self,
+        *,
+        max_sessions: int = 200,
+    ) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+        """Read recent sessions and their verbatim events from AlloyDB Express (READ ONLY).
+
+        Used on container boot to rebuild Hermes's disposable local `/tmp/hermes/state.db`
+        UI sidebar cache directly from the canonical AlloyDB Express ledger.
+        """
+        clamped = max(1, min(int(max_sessions), 1000))
+        with self._pool.transaction(
+            read_only=True,
+            statement_timeout_ms=self._config.sql_query_timeout_ms,
+        ) as cur:
+            cur.execute(
+                """
+                SELECT session_id, user_id, user_name, platform,
+                       gateway_session_key, parent_session_id,
+                       title, model, cwd, started_at, last_active_at
+                  FROM (
+                      SELECT session_id, user_id, user_name, platform,
+                             gateway_session_key, parent_session_id,
+                             title, model, cwd, started_at, last_active_at
+                        FROM hermes_sessions
+                       ORDER BY last_active_at DESC
+                       LIMIT %s
+                  ) recent
+                 ORDER BY started_at ASC
+                """,
+                (clamped,),
+            )
+            sessions = _rows_to_dicts(cur)
+            if not sessions:
+                return [], {}
+
+            session_ids = [str(s["session_id"]) for s in sessions]
+            cur.execute(
+                """
+                SELECT session_id, seq_no, role, tool_name, tool_call_id,
+                       content, tool_calls, created_at
+                  FROM hermes_events
+                 WHERE session_id = ANY(%s)
+                 ORDER BY session_id ASC, seq_no ASC
+                """,
+                (session_ids,),
+            )
+            all_events = _rows_to_dicts(cur)
+
+        events_by_session: dict[str, list[dict[str, Any]]] = {sid: [] for sid in session_ids}
+        for ev in all_events:
+            sid = str(ev["session_id"])
+            if sid in events_by_session:
+                events_by_session[sid].append(ev)
+        return sessions, events_by_session
+
     # ------------------------------------------------------------------
     # Hatchery's 4 Read-Only Agent Query Tools
     # ------------------------------------------------------------------

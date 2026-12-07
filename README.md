@@ -36,7 +36,7 @@ flowchart LR
 | **Fail-Closed v2 Checkpoints** | Declares `pre_compress_checkpoint_api_version = 2` so `compression.checkpoint_required: true` blocks lossy compaction until AlloyDB Express commits an idempotent digest-keyed checkpoint (including `agent_context="subagent"` forks). |
 | **4 Bitter-Lesson Read-Only Tools** | `alloydb_list_sessions`, `alloydb_search_events` (PG 18 RRF over `pg_textsearch` BM25 `<@> ASC` + `tsvector` + `pg_trgm` + optional vector), `alloydb_read_window`, and `alloydb_sql_query` (strict lexical validator + `SET LOCAL TRANSACTION READ ONLY`). |
 | **True IAP-Only SSO (`iap_proxy.py`)** | Cryptographically verifies Google's ES256 `X-Goog-IAP-JWT-Assertion` against `gstatic.com/iap/verify/public_key-jwk` + `HERMES_IAP_OWNER_EMAIL` allowlist, then forwards HTTP & WebSockets to loopback `127.0.0.1:9120` with an ephemeral per-boot `HERMES_DASHBOARD_SESSION_TOKEN` (zero second password prompt, zero Secret Manager credential). |
-| **Zero-GCS Home Sync** | `hermes-alloydb-bootstrap hydrate` / `flush` persists `SOUL.md`, `MEMORY.md`, `USER.md`, `config.yaml`, `cron/`, and `skills/*.md` (`<= 64 KB`) in `hermes_agent_files`. |
+| **Zero-GCS Home & UI Cache Hydration** | `hermes-alloydb-bootstrap hydrate` / `flush` persists `SOUL.md`, `MEMORY.md`, `USER.md`, `config.yaml`, `cron/`, and `skills/*.md` (`<= 64 KB`) in `hermes_agent_files`, and rebuilds Hermes's disposable local `/tmp/hermes/state.db` sidebar cache directly from `hermes_sessions` + `hermes_events` on container boot so Webapp chat history survives scale-to-zero restarts. |
 
 ---
 

@@ -364,6 +364,132 @@ class TestAlloyDBMemoryProvider(unittest.TestCase):
         with self.assertRaises(ValueError):
             run_admin_migrate(db_pool, AlloyDBLedger(db_pool), runtime_role="bad; DROP TABLE x")
 
+    def test_hydrate_sqlite_cache_rebuilds_sessions_idempotently(self) -> None:
+        from dataclasses import dataclass
+        from hermes_memory_alloydb.bootstrap_home import hydrate_sqlite_cache_from_db
+        from hermes_memory_alloydb.config import AlloyDBConfig
+        from hermes_memory_alloydb.db import AlloyDBPool
+        from hermes_memory_alloydb.ledger import AlloyDBLedger
+
+        @dataclass
+        class FakeNewSession:
+            session_id: str
+            source: str
+            model: str | None = None
+            cwd: str | None = None
+            parent_session_id: str | None = None
+            session_key: str | None = None
+            user_id: str | None = None
+            display_name: str | None = None
+
+        @dataclass
+        class FakeNewMessage:
+            role: str
+            content: str
+            timestamp: float | None = None
+            tool_calls: tuple[Any, ...] = ()
+            tool_name: str | None = None
+            tool_call_id: str | None = None
+
+        class FakeSessionsRepo:
+            def __init__(self) -> None:
+                self.rows: dict[str, dict[str, Any]] = {}
+
+            def get(self, sid: str) -> Any:
+                r = self.rows.get(sid)
+                if r is None:
+                    return None
+                return type("Rec", (), {"message_count": r["message_count"]})()
+
+            def create(self, spec: FakeNewSession) -> str:
+                self.rows.setdefault(spec.session_id, {"spec": spec, "title": None, "message_count": 0})
+                return spec.session_id
+
+            def set_title(self, sid: str, title: str) -> bool:
+                self.rows[sid]["title"] = title
+                return True
+
+        class FakeMessagesRepo:
+            def __init__(self, sessions: FakeSessionsRepo) -> None:
+                self._sessions = sessions
+                self.batches: dict[str, list[FakeNewMessage]] = {}
+
+            def append_batch(self, sid: str, msgs: list[FakeNewMessage]) -> None:
+                self.batches.setdefault(sid, []).extend(msgs)
+                self._sessions.rows[sid]["message_count"] += len(msgs)
+
+        class FakeStore:
+            def __init__(self) -> None:
+                self.sessions = FakeSessionsRepo()
+                self.messages = FakeMessagesRepo(self.sessions)
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        class ExportCursor(FakeCursor):
+            def execute(self, sql: str, params: Any = None) -> None:
+                self._pool.executed.append((sql.strip(), params))
+                norm = " ".join(sql.split()).upper()
+                if "FROM ( SELECT SESSION_ID, USER_ID" in norm:
+                    self.description = [
+                        ("session_id",), ("user_id",), ("user_name",), ("platform",),
+                        ("gateway_session_key",), ("parent_session_id",),
+                        ("title",), ("model",), ("cwd",), ("started_at",), ("last_active_at",),
+                    ]
+                    self._rows = [
+                        ("sess-1", "u1", "Admin", "desktop", None, None, "First Chat", "google/gemini-4-neon", "/tmp", "2026-12-07T21:00:00+00:00", "2026-12-07T21:05:00+00:00"),
+                    ]
+                    return
+                if "WHERE SESSION_ID = ANY(%S)" in norm:
+                    self.description = [
+                        ("session_id",), ("seq_no",), ("role",), ("tool_name",),
+                        ("tool_call_id",), ("content",), ("tool_calls",), ("created_at",),
+                    ]
+                    self._rows = [
+                        ("sess-1", 1, "user", None, None, "what can you do?", None, "2026-12-07T21:03:08+00:00"),
+                        ("sess-1", 2, "assistant", None, None, "I can help!", [{"id": "tc1"}], "2026-12-07T21:03:09+00:00"),
+                        ("sess-1", 3, "checkpoint", None, None, "internal marker", None, "2026-12-07T21:03:10+00:00"),
+                    ]
+                    return
+                super().execute(sql, params)
+
+        class ExportConn(FakeConn):
+            def cursor(self) -> FakeCursor:
+                return ExportCursor(self._pool)
+
+        class ExportPool(FakePool):
+            @contextmanager
+            def connection(self) -> Iterator[FakeConn]:
+                yield ExportConn(self)
+
+        pool = ExportPool()
+        dsn = "postgresql://sa@127.0.0.1:5432/postgres?connect_timeout=35"
+        ledger = AlloyDBLedger(AlloyDBPool(AlloyDBConfig(dsn=dsn), pool_override=pool))
+        fake_store = FakeStore()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            s1, m1 = hydrate_sqlite_cache_from_db(
+                ledger,
+                tmpdir,
+                store_opener=lambda _: (fake_store, FakeNewSession, FakeNewMessage),
+            )
+            self.assertEqual((s1, m1), (1, 2))  # skips 'checkpoint' row
+            self.assertTrue(fake_store.closed)
+            self.assertEqual(fake_store.sessions.rows["sess-1"]["title"], "First Chat")
+            self.assertEqual(len(fake_store.messages.batches["sess-1"]), 2)
+            self.assertEqual(fake_store.messages.batches["sess-1"][1].tool_calls, ({"id": "tc1"},))
+
+            # Second run must be idempotent (0 duplicate messages)
+            fake_store.closed = False
+            s2, m2 = hydrate_sqlite_cache_from_db(
+                ledger,
+                tmpdir,
+                store_opener=lambda _: (fake_store, FakeNewSession, FakeNewMessage),
+            )
+            self.assertEqual((s2, m2), (0, 0))
+            self.assertEqual(len(fake_store.messages.batches["sess-1"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
