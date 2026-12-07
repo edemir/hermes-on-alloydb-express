@@ -65,6 +65,8 @@ class TestSQLAndDeployInvariants(unittest.TestCase):
     def test_cloud_run_manifest_meets_iap_sso_and_scale_to_zero_invariants(self) -> None:
         manifest = (REPO_ROOT / "deploy" / "cloud-run" / "service.yaml").read_text(encoding="utf-8")
         self.assertIn('run.googleapis.com/iap-enabled: "true"', manifest)
+        self.assertIn('run.googleapis.com/cpu-throttling: "false"', manifest)
+        self.assertIn('run.googleapis.com/startup-cpu-boost: "true"', manifest)
         self.assertIn('autoscaling.knative.dev/minScale: "0"', manifest)
         self.assertIn('autoscaling.knative.dev/maxScale: "10"', manifest)
         self.assertIn("vpc-access-egress: private-ranges-only", manifest)
