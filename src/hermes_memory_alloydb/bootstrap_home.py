@@ -31,6 +31,23 @@ def _quote_ident(ident: str) -> str:
     return '"' + ident.replace('"', '""') + '"'
 
 
+def find_sql_dir() -> Path:
+    """Locate the SQL migrations directory across editable, site-packages, and Docker installs."""
+    candidates = [
+        Path(os.environ["HERMES_ALLOYDB_SQL_DIR"]) if os.environ.get("HERMES_ALLOYDB_SQL_DIR") else None,
+        Path(__file__).resolve().parent / "sql",
+        Path("/opt/hermes-alloydb/sql"),
+        Path(__file__).resolve().parents[2] / "sql",
+        Path.cwd() / "sql",
+    ]
+    for cand in candidates:
+        if cand is not None and (cand / "001_schema.sql").is_file():
+            return cand
+    raise FileNotFoundError(
+        "Could not locate 001_schema.sql. Set HERMES_ALLOYDB_SQL_DIR or run from the repository root."
+    )
+
+
 def run_admin_migrate(
     pool: AlloyDBPool,
     ledger: AlloyDBLedger,
@@ -43,7 +60,7 @@ def run_admin_migrate(
     if not _SAFE_ROLE_RE.match(runtime_role):
         raise ValueError(f"Invalid AlloyDB runtime role identifier: {runtime_role!r}")
 
-    sql_dir = Path(__file__).resolve().parents[2] / "sql"
+    sql_dir = find_sql_dir()
     ledger.apply_sql_file(sql_dir / "001_schema.sql")
     logger.info("Applied 001_schema.sql.")
 
@@ -97,10 +114,9 @@ def run_bootstrap(
             return 0
 
         if apply_schema:
-            sql_file = Path(__file__).resolve().parents[2] / "sql" / "001_schema.sql"
-            if sql_file.is_file():
-                ledger.apply_sql_file(sql_file)
-                logger.info("Verified AlloyDB Express schema (001_schema.sql).")
+            sql_file = find_sql_dir() / "001_schema.sql"
+            ledger.apply_sql_file(sql_file)
+            logger.info("Verified AlloyDB Express schema (001_schema.sql).")
 
         if action == "hydrate":
             n = ledger.hydrate_agent_files_from_db(hermes_home)

@@ -79,13 +79,22 @@ DB_RUNTIME_ROLE_URLENC="${DB_RUNTIME_ROLE//@/%40}"
 TMP_DIR="$(mktemp -d /tmp/hermes-cr.XXXXXX)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
+render_tmpl() {
+  python3 -c '
+import os, re, sys
+txt = open(sys.argv[1]).read()
+out = re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", lambda m: os.environ.get(m.group(1), m.group(0)), txt)
+open(sys.argv[2], "w").write(out)
+' "$1" "$2"
+}
+
 export SERVICE_NAME MIGRATE_JOB_NAME SMOKE_JOB_NAME PROJECT_ID REGION \
        VPC_NETWORK VPC_SUBNET CLUSTER_ID ADMIN_SA_EMAIL RUNTIME_SA_EMAIL \
        DB_ADMIN_ROLE_URLENC DB_RUNTIME_ROLE DB_RUNTIME_ROLE_URLENC \
        HERMES_IMAGE_DIGEST TENANT_PROFILE GCS_MEDIA_BUCKET WEBAPP_AUTH_SECRET
 
 echo "==> 4. Deploying & executing VPC admin migration Cloud Run Job (${MIGRATE_JOB_NAME})..."
-envsubst < "${REPO_ROOT}/deploy/cloud-run/job-migrate.yaml" > "${TMP_DIR}/job-migrate.yaml"
+render_tmpl "${REPO_ROOT}/deploy/cloud-run/job-migrate.yaml" "${TMP_DIR}/job-migrate.yaml"
 gcloud run jobs replace "${TMP_DIR}/job-migrate.yaml" \
   --region="${REGION}" \
   --project="${PROJECT_ID}"
@@ -96,7 +105,7 @@ gcloud run jobs execute "${MIGRATE_JOB_NAME}" \
 
 if [[ "${SKIP_SMOKE_TEST}" != "true" ]]; then
   echo "==> 5. Deploying & executing live PG 18 smoke test Cloud Run Job (${SMOKE_JOB_NAME})..."
-  envsubst < "${REPO_ROOT}/deploy/cloud-run/job-smoke.yaml" > "${TMP_DIR}/job-smoke.yaml"
+  render_tmpl "${REPO_ROOT}/deploy/cloud-run/job-smoke.yaml" "${TMP_DIR}/job-smoke.yaml"
   gcloud run jobs replace "${TMP_DIR}/job-smoke.yaml" \
     --region="${REGION}" \
     --project="${PROJECT_ID}"
@@ -107,7 +116,7 @@ if [[ "${SKIP_SMOKE_TEST}" != "true" ]]; then
 fi
 
 echo "==> 6. Deploying digest-pinned Cloud Run Gen2 Service (${SERVICE_NAME}) behind native IAP..."
-envsubst < "${REPO_ROOT}/deploy/cloud-run/service.yaml" > "${TMP_DIR}/service.yaml"
+render_tmpl "${REPO_ROOT}/deploy/cloud-run/service.yaml" "${TMP_DIR}/service.yaml"
 gcloud run services replace "${TMP_DIR}/service.yaml" \
   --region="${REGION}" \
   --project="${PROJECT_ID}"

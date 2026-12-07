@@ -61,17 +61,12 @@ spec:
                   name: "${WEBAPP_AUTH_SECRET}"
                   key: latest
           startupProbe:
+            # Purely in-process TCP check — ZERO SQL queries so AlloyDB Express pauses after 15m idle!
             tcpSocket:
               port: 8080
             initialDelaySeconds: 3
             periodSeconds: 5
             failureThreshold: 24
-          livenessProbe:
-            # Purely in-process TCP check — ZERO SQL queries so AlloyDB Express pauses after 15m idle!
-            tcpSocket:
-              port: 8080
-            periodSeconds: 30
-            failureThreshold: 3
 
         - name: alloydb-proxy
           image: gcr.io/alloydb-connectors/alloydb-auth-proxy:latest

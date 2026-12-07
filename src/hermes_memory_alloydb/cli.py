@@ -33,15 +33,12 @@ def _build_ledger(args: Any) -> tuple[AlloyDBPool, AlloyDBLedger]:
 
 
 def _find_sql_dir() -> Path:
-    # Check repo layout first, then installed package neighbors.
-    candidates = [
-        Path(__file__).resolve().parents[2] / "sql",
-        Path.cwd() / "sql",
-    ]
-    for cand in candidates:
-        if cand.is_dir():
-            return cand
-    raise SystemExit("Could not locate sql/ migration directory (001_schema.sql).")
+    from .bootstrap_home import find_sql_dir
+
+    try:
+        return find_sql_dir()
+    except FileNotFoundError as exc:
+        raise SystemExit(str(exc)) from exc
 
 
 def _handle_command(args: argparse.Namespace) -> None:
