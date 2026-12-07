@@ -4,25 +4,31 @@ Listens on `0.0.0.0:${PORT:-8080}` (Cloud Run's ingress port), verifies Google's
 ES256-signed `X-Goog-IAP-JWT-Assertion` header against Google's IAP JWK set +
 `HERMES_IAP_OWNER_EMAIL` allowlist, and proxies HTTP/1.1 + WebSocket traffic to
 Hermes Webapp listening strictly on loopback `127.0.0.1:${HERMES_INTERNAL_PORT:-9120}`
-using an ephemeral per-boot `HERMES_DASHBOARD_SESSION_TOKEN`.
+using the per-boot 43-character token written to `$HERMES_HOME/webapp/session-token`.
 
-Result:
-  - True single sign-on via Google Cloud IAP (zero second login screen, zero
-    Secret Manager password).
-  - Fail-closed cryptographic verification on every request (403 Forbidden if
-    IAP JWT is missing, invalid, expired, or from an unauthorized email).
-  - Zero-SQL health endpoint (`GET /_iap_proxy/alive`) so Cloud Run startup and
-    liveness probes never wake AlloyDB Express.
+Loopback Webapp SPA SSO Handoff:
+  Hermes's Webapp React SPA (`browser-launch-session.ts`) reads its loopback
+  session token from `sessionStorage["hermes.webapp.session.v1:[origin, basePath]"]`
+  before calling `/api/*`. On an IAP-verified HTML document navigation without a
+  one-shot `hermes_iap_boot=<boot_nonce>` cookie, this proxy serves a tiny,
+  uncached CSP-nonce'd handoff page (matching Hermes's own `/webapp/launch`)
+  that writes the token into `sessionStorage`, sets the one-shot boot cookie,
+  and reloads cleanly—then clears the cookie on the reloaded document so new
+  tabs and post-scale-to-zero restarts all sign in seamlessly with zero second
+  password prompt.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
+import secrets
 import signal
 import sys
 from dataclasses import dataclass
+from http.cookies import SimpleCookie
 from typing import Any, Callable
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -31,8 +37,27 @@ logger = logging.getLogger(__name__)
 IAP_JWKS_URL = "https://www.gstatic.com/iap/verify/public_key-jwk"
 IAP_ISSUER = "https://cloud.google.com/iap"
 HEALTH_PATH = "/_iap_proxy/alive"
+BOOT_COOKIE_NAME = "hermes_iap_boot"
 MAX_HEADER_BYTES = 65_536
 STREAM_CHUNK_BYTES = 65_536
+
+_NON_DOCUMENT_PREFIXES = (
+    "/api/",
+    "/assets/",
+    "/ds-assets/",
+    "/fonts/",
+    "/fonts-terminal/",
+    "/dashboard-plugins/",
+    "/webapp/",
+    "/auth/",
+)
+_NON_DOCUMENT_EXACT = frozenset({
+    "/favicon.ico",
+    "/apple-touch-icon.png",
+    "/notification-worker.js",
+    "/robots.txt",
+    "/manifest.json",
+})
 
 
 class IAPAuthError(Exception):
@@ -128,6 +153,7 @@ class ProxyConfig:
     session_token: str
     allowed_emails: frozenset[str]
     audience: str | None = None
+    enable_spa_handoff: bool = True
 
 
 def inject_ws_token(target: str, session_token: str) -> str:
@@ -138,6 +164,66 @@ def inject_ws_token(target: str, session_token: str) -> str:
         query_items.append(("token", session_token))
     new_query = urlencode(query_items)
     return urlunsplit((parts.scheme, parts.netloc, parts.path or "/", new_query, parts.fragment))
+
+
+def is_html_document_request(method: str, path: str, headers: list[tuple[str, str]]) -> bool:
+    """Return True when this request is a browser HTML navigation eligible for SPA SSO handoff."""
+    if method != "GET":
+        return False
+    if path in _NON_DOCUMENT_EXACT or any(path.startswith(p) for p in _NON_DOCUMENT_PREFIXES):
+        return False
+    hdr_map = {k.lower(): v for k, v in headers}
+    if hdr_map.get("upgrade", "").strip().lower() == "websocket":
+        return False
+    sec_dest = hdr_map.get("sec-fetch-dest", "").strip().lower()
+    if sec_dest and sec_dest != "document":
+        return False
+    accept = hdr_map.get("accept", "").lower()
+    return "text/html" in accept or path == "/"
+
+
+def extract_cookie_value(headers: list[tuple[str, str]], cookie_name: str) -> str | None:
+    """Read a cookie value across one or more `Cookie:` request headers."""
+    for name, value in headers:
+        if name.lower() != "cookie":
+            continue
+        jar = SimpleCookie()
+        try:
+            jar.load(value)
+        except Exception:
+            continue
+        if cookie_name in jar:
+            return jar[cookie_name].value
+    return None
+
+
+def build_spa_handoff_response(session_token: str, boot_nonce: str, *, base_path: str = "") -> bytes:
+    """Build an uncached CSP-nonce'd HTML page that seeds Hermes SPA `sessionStorage` and reloads."""
+    script_nonce = secrets.token_urlsafe(16)
+    token_js = json.dumps(session_token).replace("</", "<\\/")
+    base_js = json.dumps(base_path).replace("</", "<\\/")
+    script = (
+        f"try{{sessionStorage.setItem(`hermes.webapp.session.v1:${{JSON.stringify([location.origin,{base_js}])}}`,{token_js});}}"
+        f"catch(e){{document.getElementById('status').textContent='Allow browser site storage for this address, then reload.';throw e;}}"
+        f"location.replace(location.href);"
+    )
+    body = (
+        '<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer">'
+        '<title>Signing in to Hermes</title>'
+        '<p id="status" style="font-family:system-ui,sans-serif;padding:2rem;color:#888">Signing in via Google IAP…</p>'
+        f'<script nonce="{script_nonce}">{script}</script>'
+    ).encode("utf-8")
+    return (
+        f"HTTP/1.1 200 OK\r\n"
+        f"Content-Type: text/html; charset=utf-8\r\n"
+        f"Content-Length: {len(body)}\r\n"
+        f"Cache-Control: no-store\r\n"
+        f"Referrer-Policy: no-referrer\r\n"
+        f"Content-Security-Policy: default-src 'none'; script-src 'nonce-{script_nonce}'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'\r\n"
+        f"Set-Cookie: {BOOT_COOKIE_NAME}={boot_nonce}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=30\r\n"
+        f"Connection: close\r\n"
+        f"\r\n"
+    ).encode("ascii") + body
 
 
 def rewrite_request_headers(
@@ -184,7 +270,7 @@ def rewrite_request_headers(
     if not has_fwd_proto:
         out.append(("X-Forwarded-Proto", "https"))
 
-    # Inject Hermes session token so Hermes skips any second login screen.
+    # Inject Hermes session token so Hermes REST & WS endpoints authenticate cleanly.
     out.append(("Authorization", f"Bearer {session_token}"))
     out.append(("X-Hermes-Session-Token", session_token))
     if not is_websocket:
@@ -256,6 +342,27 @@ async def _pipe_stream(src: asyncio.StreamReader, dst: asyncio.StreamWriter) -> 
             pass
 
 
+async def _pipe_response_clearing_cookie(
+    upstream_reader: asyncio.StreamReader,
+    client_writer: asyncio.StreamWriter,
+) -> None:
+    """Inject a clearing Set-Cookie for BOOT_COOKIE_NAME into the upstream HTTP response."""
+    try:
+        head = await upstream_reader.readuntil(b"\r\n\r\n")
+    except asyncio.IncompleteReadError as exc:
+        if exc.partial:
+            client_writer.write(exc.partial)
+            await client_writer.drain()
+        return
+
+    clear_hdr = (
+        f"Set-Cookie: {BOOT_COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0\r\n"
+    ).encode("ascii")
+    client_writer.write(head[:-2] + clear_hdr + b"\r\n")
+    await client_writer.drain()
+    await _pipe_stream(upstream_reader, client_writer)
+
+
 async def _forward_request_body(
     client_reader: asyncio.StreamReader,
     upstream_writer: asyncio.StreamWriter,
@@ -274,7 +381,6 @@ async def _forward_request_body(
             size_str = size_line.split(b";", 1)[0].strip()
             chunk_size = int(size_str, 16)
             if chunk_size == 0:
-                # Copy trailing headers until empty CRLF
                 while True:
                     trailer = await client_reader.readline()
                     upstream_writer.write(trailer)
@@ -307,8 +413,10 @@ class IAPReverseProxy:
         config: ProxyConfig,
         *,
         verifier: Callable[[str | None], dict[str, Any]] | None = None,
+        boot_nonce: str | None = None,
     ) -> None:
         self._config = config
+        self._boot_nonce = boot_nonce or secrets.token_urlsafe(16)
         if verifier is not None:
             self._verify_fn = verifier
         else:
@@ -318,6 +426,10 @@ class IAPReverseProxy:
             )
             self._verify_fn = jwt_verifier.verify
         self._server: asyncio.AbstractServer | None = None
+
+    @property
+    def boot_nonce(self) -> str:
+        return self._boot_nonce
 
     async def start(self) -> asyncio.AbstractServer:
         self._server = await asyncio.start_server(
@@ -382,6 +494,18 @@ class IAPReverseProxy:
                 await client_writer.drain()
                 return
 
+            # Seed Hermes Webapp SPA's `sessionStorage` credential on first document load per tab.
+            clear_boot_cookie = False
+            if self._config.enable_spa_handoff and is_html_document_request(method, path_only, headers):
+                cookie_val = extract_cookie_value(headers, BOOT_COOKIE_NAME)
+                if cookie_val != self._boot_nonce:
+                    client_writer.write(
+                        build_spa_handoff_response(self._config.session_token, self._boot_nonce)
+                    )
+                    await client_writer.drain()
+                    return
+                clear_boot_cookie = True
+
             is_ws = any(
                 k.lower() == "upgrade" and v.strip().lower() == "websocket"
                 for k, v in headers
@@ -420,7 +544,10 @@ class IAPReverseProxy:
                 )
             else:
                 await _forward_request_body(client_reader, upstream_writer, headers)
-                await _pipe_stream(upstream_reader, client_writer)
+                if clear_boot_cookie:
+                    await _pipe_response_clearing_cookie(upstream_reader, client_writer)
+                else:
+                    await _pipe_stream(upstream_reader, client_writer)
         except Exception as exc:
             logger.debug("Proxy connection error: %s", exc)
         finally:

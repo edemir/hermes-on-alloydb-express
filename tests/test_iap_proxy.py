@@ -150,7 +150,31 @@ class TestIAPProxyIntegration(unittest.IsolatedAsyncioTestCase):
             )
             self.assertIn(b"403 Forbidden", bad_jwt)
 
-            # 4. Valid IAP JWT -> forwarded with Bearer session token & rewritten Origin
+            # 4. Valid IAP JWT on HTML document GET / without boot cookie -> returns SPA sessionStorage handoff
+            handoff_resp = await raw_exchange(
+                b"GET / HTTP/1.1\r\n"
+                b"Host: hermes.run.app\r\n"
+                b"Accept: text/html\r\n"
+                b"X-Goog-IAP-JWT-Assertion: valid-owner-jwt\r\n\r\n"
+            )
+            self.assertIn(b"200 OK", handoff_resp)
+            self.assertIn(b"hermes.webapp.session.v1:", handoff_resp)
+            self.assertIn(b"ephemeral-boot-token-32chars-xyz", handoff_resp)
+            self.assertIn(f"Set-Cookie: hermes_iap_boot={proxy.boot_nonce};".encode("ascii"), handoff_resp)
+
+            # 4b. Reload GET / with matching boot cookie -> forwards to upstream & clears one-shot cookie
+            reloaded_resp = await raw_exchange(
+                b"GET / HTTP/1.1\r\n"
+                b"Host: hermes.run.app\r\n"
+                b"Accept: text/html\r\n"
+                + f"Cookie: hermes_iap_boot={proxy.boot_nonce}\r\n".encode("ascii")
+                + b"X-Goog-IAP-JWT-Assertion: valid-owner-jwt\r\n\r\n"
+            )
+            self.assertIn(b"200 OK", reloaded_resp)
+            self.assertIn(b"hello-from-hermes", reloaded_resp)
+            self.assertIn(b"Set-Cookie: hermes_iap_boot=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0", reloaded_resp)
+
+            # 5. Valid IAP JWT on /api/status -> forwarded directly with Bearer session token & rewritten Origin
             ok_resp = await raw_exchange(
                 b"GET /api/status HTTP/1.1\r\n"
                 b"Host: hermes.run.app\r\n"
@@ -163,7 +187,7 @@ class TestIAPProxyIntegration(unittest.IsolatedAsyncioTestCase):
             self.assertIn(b"Authorization: Bearer ephemeral-boot-token-32chars-xyz", last_head)
             self.assertIn(f"Origin: http://127.0.0.1:{upstream_port}".encode("ascii"), last_head)
 
-            # 5. WebSocket upgrade with valid IAP JWT -> injects ?token= and splices bidirectionally
+            # 6. WebSocket upgrade with valid IAP JWT -> injects ?token= and splices bidirectionally
             ws_resp = await raw_exchange(
                 b"GET /api/ws HTTP/1.1\r\n"
                 b"Host: hermes.run.app\r\n"
