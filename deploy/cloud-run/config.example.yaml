@@ -1,0 +1,26 @@
+# Hermes Agent configuration tuned for:
+#   - Gemini 4 Neon on Google Vertex AI (IAM-authenticated, $0.15/M cached input)
+#   - AlloyDB Express (PostgreSQL 18) Bitter-Lesson raw event ledger
+#   - Fail-closed API v2 pre-compress checkpoints (never lose raw evidence on compaction)
+
+model:
+  provider: vertex
+  model: gemini-4-neon
+  vertex_location: global
+
+memory:
+  # Built-in bounded MEMORY.md / USER.md act as the frozen L0 hot cache
+  # (mirrored into AlloyDB Express via on_memory_write).
+  memory_enabled: true
+  user_profile_enabled: true
+  # External provider stores immutable raw event log + exposes PG 18 search & SQL tools.
+  provider: alloydb
+
+compression:
+  # Fail-closed gate: Hermes will NEVER compact a session until AlloyDB Express
+  # confirms the API v2 durable checkpoint is committed.
+  checkpoint_required: true
+
+security:
+  redact_secrets: true
+  allow_lazy_installs: false

@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hermes-memory-alloydb"
+version = "0.1.0"
+description = "Bitter-Lesson raw event ledger Memory Provider plugin for Hermes Agent backed by AlloyDB Express (PostgreSQL 18)"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = [
+    "psycopg[binary]>=3.2.0",
+    "psycopg-pool>=3.2.0",
+]
+
+[project.optional-dependencies]
+gcs = [
+    "google-cloud-storage>=2.18.0",
+]
+dev = [
+    "pytest>=8.0",
+    "pyyaml>=6.0",
+]
+
+[project.entry-points."hermes_agent.memory_providers"]
+alloydb = "hermes_memory_alloydb:register"
+
+[project.scripts]
+hermes-alloydb-bootstrap = "hermes_memory_alloydb.bootstrap_home:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+hermes_memory_alloydb = ["skills/**/*.md"]

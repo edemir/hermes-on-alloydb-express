@@ -1,0 +1,88 @@
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: ${SERVICE_NAME}
+  annotations:
+    run.googleapis.com/ingress: all
+    run.googleapis.com/iap-enabled: "true"
+    run.googleapis.com/launch-stage: BETA
+spec:
+  template:
+    metadata:
+      annotations:
+        run.googleapis.com/execution-environment: gen2
+        run.googleapis.com/network-interfaces: '[{"network":"${VPC_NETWORK}","subnetwork":"${VPC_SUBNET}"}]'
+        run.googleapis.com/vpc-access-egress: private-ranges-only
+        autoscaling.knative.dev/minScale: "0"
+        autoscaling.knative.dev/maxScale: "10" # 10 pods * 10 max pool = 100 conns (<= 120 role limit < 200 Express cap)
+        run.googleapis.com/container-dependencies: '{"hermes":["alloydb-proxy"]}'
+    spec:
+      containerConcurrency: 40
+      timeoutSeconds: 300
+      serviceAccountName: "${RUNTIME_SA_EMAIL}"
+      containers:
+        - name: hermes
+          image: "${HERMES_IMAGE_DIGEST}"
+          ports:
+            - containerPort: 8080
+          resources:
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          env:
+            - name: HERMES_HOME
+              value: "/tmp/hermes"
+            - name: HERMES_ALLOYDB_DSN
+              value: "postgresql://${DB_RUNTIME_ROLE_URLENC}@127.0.0.1:5432/postgres?connect_timeout=35"
+            - name: HERMES_ALLOYDB_TENANT_PROFILE
+              value: "${TENANT_PROFILE}"
+            - name: VIBE_DB_POOL_MIN
+              value: "0"
+            - name: VIBE_DB_POOL_MAX
+              value: "10"
+            - name: HERMES_ALLOYDB_CONNECT_TIMEOUT
+              value: "35"
+            - name: HERMES_ALLOYDB_APPLY_SCHEMA_ON_BOOT
+              value: "true"
+            # Leave empty for zero-GCS default; set to a bucket name for >64 KB media offload.
+            - name: HERMES_ALLOYDB_GCS_BUCKET
+              value: "${GCS_MEDIA_BUCKET}"
+            # Vertex AI (Gemini 4 Neon) authenticated via IAM runtime Service Account — no static API key.
+            - name: GOOGLE_CLOUD_PROJECT
+              value: "${PROJECT_ID}"
+            - name: GOOGLE_CLOUD_LOCATION
+              value: "global"
+          startupProbe:
+            tcpSocket:
+              port: 8080
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            failureThreshold: 24
+          livenessProbe:
+            # Purely in-process TCP/HTTP check — ZERO SQL queries so AlloyDB Express pauses after 15m idle!
+            tcpSocket:
+              port: 8080
+            periodSeconds: 30
+            failureThreshold: 3
+
+        - name: alloydb-proxy
+          image: gcr.io/alloydb-connectors/alloydb-auth-proxy:latest
+          args:
+            - "projects/${PROJECT_ID}/locations/${REGION}/clusters/${CLUSTER_ID}/instances/primary"
+            - "--psc"
+            - "--auto-iam-authn"
+            - "--address=127.0.0.1"
+            - "--port=5432"
+            - "--health-check"
+            - "--http-address=0.0.0.0"
+            - "--http-port=9090"
+          resources:
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          startupProbe:
+            httpGet:
+              path: /startup
+              port: 9090
+            periodSeconds: 2
+            failureThreshold: 20

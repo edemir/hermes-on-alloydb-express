@@ -1,0 +1,974 @@
+"""PostgreSQL 18 / AlloyDB Express raw event ledger & Bitter-Lesson query engine."""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import logging
+import re
+from pathlib import Path
+from typing import Any
+
+from .config import AlloyDBConfig
+from .db import AlloyDBPool
+from .media import MediaRecord, UploaderFn, extract_text_and_gate_message
+from .sql_guard import validate_read_only_sql
+
+logger = logging.getLogger(__name__)
+
+_REL_DURATION_RE = re.compile(r"^\s*(\d+)\s*([smhdw])\s*$", re.IGNORECASE)
+_LTREE_LABEL_RE = re.compile(r"[^A-Za-z0-9_]")
+
+# Relative paths under $HERMES_HOME eligible for zero-GCS text persistence in AlloyDB Express.
+SYNC_ROOT_FILES = ("SOUL.md", "config.yaml", "alloydb.json")
+SYNC_SUBDIRS = ("memories", "skills", "cron")
+SYNC_ALLOWED_EXTS = frozenset({".md", ".yaml", ".yml", ".json", ".toml", ".txt"})
+
+
+def parse_time_bound(value: str | None, *, now: dt.datetime | None = None) -> dt.datetime | None:
+    """Parse an ISO-8601 timestamp or relative duration ('24h', '7d', '2w', '30m')."""
+    if not value or not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+
+    ref = now or dt.datetime.now(dt.timezone.utc)
+    m = _REL_DURATION_RE.match(raw)
+    if m:
+        amount = int(m.group(1))
+        unit = m.group(2).lower()
+        delta_map = {
+            "s": dt.timedelta(seconds=amount),
+            "m": dt.timedelta(minutes=amount),
+            "h": dt.timedelta(hours=amount),
+            "d": dt.timedelta(days=amount),
+            "w": dt.timedelta(weeks=amount),
+        }
+        return ref - delta_map[unit]
+
+    iso = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    parsed = dt.datetime.fromisoformat(iso)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed
+
+
+def sanitize_ltree_label(raw: str) -> str:
+    """Convert an arbitrary session_id into a valid PostgreSQL `ltree` label."""
+    cleaned = _LTREE_LABEL_RE.sub("_", raw).strip("_")
+    if not cleaned:
+        return "s_" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+    if cleaned[0].isdigit():
+        cleaned = "s_" + cleaned
+    return cleaned[:64]
+
+
+def compute_sha256(data: str | bytes) -> str:
+    payload = data.encode("utf-8") if isinstance(data, str) else data
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _json_safe(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, (dt.datetime, dt.date)):
+        return value.isoformat()
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    return str(value)
+
+
+def _rows_to_dicts(cur: Any) -> list[dict[str, Any]]:
+    desc = getattr(cur, "description", None) or []
+    cols = [d[0] if isinstance(d, (tuple, list)) else getattr(d, "name", f"col_{i}") for i, d in enumerate(desc)]
+    rows = cur.fetchall() or []
+    result: list[dict[str, Any]] = []
+    for row in rows:
+        if isinstance(row, dict):
+            result.append({k: _json_safe(v) for k, v in row.items()})
+        else:
+            result.append({cols[i]: _json_safe(row[i]) for i in range(min(len(cols), len(row)))})
+    return result
+
+
+class AlloyDBLedger:
+    """Encapsulates all SQL reads/writes against the AlloyDB Express event ledger."""
+
+    def __init__(
+        self,
+        pool: AlloyDBPool,
+        *,
+        media_uploader: UploaderFn | None = None,
+    ) -> None:
+        self._pool = pool
+        self._config: AlloyDBConfig = pool.config
+        self._media_uploader = media_uploader
+
+    @property
+    def tenant_profile(self) -> str:
+        return self._config.tenant_profile
+
+    # ------------------------------------------------------------------
+    # Schema Migration
+    # ------------------------------------------------------------------
+    def apply_sql_file(self, sql_path: Path) -> None:
+        sql_text = sql_path.read_text(encoding="utf-8")
+        with self._pool.transaction(self.tenant_profile) as cur:
+            cur.execute(sql_text)
+
+    # ------------------------------------------------------------------
+    # Write Path (Zero LLM Calls — Immutable Event Appends)
+    # ------------------------------------------------------------------
+    def upsert_session(
+        self,
+        session_id: str,
+        *,
+        user_id: str | None = None,
+        user_name: str | None = None,
+        platform: str = "cli",
+        gateway_session_key: str | None = None,
+        parent_session_id: str | None = None,
+        title: str | None = None,
+        title_source: str | None = None,
+        model: str | None = None,
+        cwd: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        label = sanitize_ltree_label(session_id)
+        with self._pool.transaction(self.tenant_profile) as cur:
+            lineage_expr = label
+            if parent_session_id:
+                cur.execute(
+                    """
+                    SELECT lineage_path::text
+                      FROM hermes_sessions
+                     WHERE tenant_profile = %s AND session_id = %s
+                    """,
+                    (self.tenant_profile, parent_session_id),
+                )
+                row = cur.fetchone()
+                if row and row[0]:
+                    lineage_expr = f"{row[0]}.{label}"
+
+            cur.execute(
+                """
+                INSERT INTO hermes_sessions (
+                    session_id, tenant_profile, user_id, user_name, platform,
+                    gateway_session_key, parent_session_id, lineage_path,
+                    title, title_source, model, cwd, metadata, last_active_at
+                )
+                VALUES (
+                    %s, %s, %s, %s, %s,
+                    %s, %s, %s::ltree,
+                    %s, %s, %s, %s, %s::jsonb, clock_timestamp()
+                )
+                ON CONFLICT (tenant_profile, session_id) DO UPDATE SET
+                    user_id = COALESCE(EXCLUDED.user_id, hermes_sessions.user_id),
+                    user_name = COALESCE(EXCLUDED.user_name, hermes_sessions.user_name),
+                    title = COALESCE(EXCLUDED.title, hermes_sessions.title),
+                    title_source = COALESCE(EXCLUDED.title_source, hermes_sessions.title_source),
+                    model = COALESCE(EXCLUDED.model, hermes_sessions.model),
+                    cwd = COALESCE(EXCLUDED.cwd, hermes_sessions.cwd),
+                    last_active_at = clock_timestamp()
+                """,
+                (
+                    session_id,
+                    self.tenant_profile,
+                    user_id,
+                    user_name,
+                    platform or "cli",
+                    gateway_session_key,
+                    parent_session_id,
+                    lineage_expr,
+                    title,
+                    title_source,
+                    model,
+                    cwd,
+                    json.dumps(metadata or {}),
+                ),
+            )
+
+    def append_turn_events(
+        self,
+        session_id: str,
+        *,
+        user_content: str = "",
+        assistant_content: str = "",
+        messages: list[dict[str, Any]] | None = None,
+        turn_number: int | None = None,
+        author_id: str | None = None,
+        author_name: str | None = None,
+        author_is_bot: bool = False,
+        model: str | None = None,
+        platform: str = "cli",
+    ) -> int:
+        """Append raw events for a completed turn (verbatim, zero LLM extraction).
+
+        If `messages` is provided (OpenAI-style list including tool calls and
+        tool outputs), records every new message sequentially; otherwise records
+        the `(user_content, assistant_content)` pair.
+        """
+        raw_items: list[dict[str, Any]] = []
+        if messages:
+            for msg in messages:
+                if isinstance(msg, dict):
+                    raw_items.append(msg)
+        else:
+            if user_content:
+                raw_items.append({"role": "user", "content": user_content})
+            if assistant_content:
+                raw_items.append({"role": "assistant", "content": assistant_content})
+
+        if not raw_items:
+            return 0
+
+        inserted = 0
+        with self._pool.transaction(self.tenant_profile) as cur:
+            # Ensure session row exists even if sync_turn fires before explicit session upsert.
+            label = sanitize_ltree_label(session_id)
+            cur.execute(
+                """
+                INSERT INTO hermes_sessions (session_id, tenant_profile, platform, lineage_path, model)
+                VALUES (%s, %s, %s, %s::ltree, %s)
+                ON CONFLICT (tenant_profile, session_id) DO UPDATE SET
+                    model = COALESCE(EXCLUDED.model, hermes_sessions.model),
+                    last_active_at = clock_timestamp()
+                """,
+                (session_id, self.tenant_profile, platform or "cli", label, model),
+            )
+
+            cur.execute(
+                """
+                SELECT COALESCE(MAX(seq_no), 0)
+                  FROM hermes_events
+                 WHERE tenant_profile = %s AND session_id = %s
+                """,
+                (self.tenant_profile, session_id),
+            )
+            max_seq_row = cur.fetchone()
+            current_max_seq = int(max_seq_row[0]) if max_seq_row and max_seq_row[0] is not None else 0
+
+            # If full conversation `messages` list was passed, only append the new tail beyond
+            # already-recorded seq_no to remain idempotent across turns.
+            if messages and len(raw_items) > current_max_seq:
+                start_seq = current_max_seq + 1
+                to_insert = list(enumerate(raw_items[current_max_seq:], start=start_seq))
+            elif messages:
+                return 0
+            else:
+                to_insert = list(enumerate(raw_items, start=current_max_seq + 1))
+
+            for seq_no, msg in to_insert:
+                role = str(msg.get("role", "user")).lower()
+                if role not in {"user", "assistant", "tool", "system", "checkpoint"}:
+                    role = "system"
+
+                text, media_records = extract_text_and_gate_message(
+                    msg,
+                    tenant_profile=self.tenant_profile,
+                    max_inline_bytes=self._config.max_inline_media_bytes,
+                    gcs_bucket=self._config.gcs_bucket,
+                    gcs_prefix=self._config.gcs_prefix,
+                    uploader=self._media_uploader,
+                )
+                tool_calls = msg.get("tool_calls")
+                tool_name = msg.get("name") or msg.get("tool_name")
+                tool_call_id = msg.get("tool_call_id")
+                extra_meta = {
+                    k: v
+                    for k, v in msg.items()
+                    if k not in {"role", "content", "tool_calls", "name", "tool_name", "tool_call_id"}
+                }
+                digest = compute_sha256(
+                    json.dumps(
+                        {
+                            "role": role,
+                            "content": text,
+                            "tool_name": tool_name,
+                            "tool_calls": tool_calls,
+                        },
+                        sort_keys=True,
+                        default=str,
+                    )
+                )
+
+                cur.execute(
+                    """
+                    INSERT INTO hermes_events (
+                        tenant_profile, session_id, seq_no, turn_number, role,
+                        author_id, author_name, author_is_bot,
+                        tool_name, tool_call_id, content, tool_calls, metadata, content_sha256
+                    )
+                    VALUES (
+                        %s, %s, %s, %s, %s,
+                        %s, %s, %s,
+                        %s, %s, %s, %s::jsonb, %s::jsonb, %s
+                    )
+                    ON CONFLICT (tenant_profile, session_id, seq_no) DO NOTHING
+                    RETURNING event_id
+                    """,
+                    (
+                        self.tenant_profile,
+                        session_id,
+                        seq_no,
+                        turn_number,
+                        role,
+                        author_id if role == "user" else None,
+                        author_name if role == "user" else None,
+                        author_is_bot if role == "user" else (role == "assistant"),
+                        tool_name,
+                        tool_call_id,
+                        text,
+                        json.dumps(tool_calls, default=str) if tool_calls is not None else None,
+                        json.dumps(extra_meta, default=str),
+                        digest,
+                    ),
+                )
+                ev_row = cur.fetchone()
+                event_id = str(ev_row[0]) if ev_row and ev_row[0] else None
+                if event_id:
+                    inserted += 1
+                    self._record_media_objects(cur, session_id=session_id, event_id=event_id, records=media_records)
+
+            if inserted > 0:
+                cur.execute(
+                    """
+                    UPDATE hermes_sessions
+                       SET message_count = (
+                               SELECT COUNT(*) FROM hermes_events
+                                WHERE tenant_profile = %s AND session_id = %s
+                           ),
+                           last_active_at = clock_timestamp()
+                     WHERE tenant_profile = %s AND session_id = %s
+                    """,
+                    (self.tenant_profile, session_id, self.tenant_profile, session_id),
+                )
+
+        return inserted
+
+    def _record_media_objects(
+        self,
+        cur: Any,
+        *,
+        session_id: str,
+        event_id: str,
+        records: list[MediaRecord],
+    ) -> None:
+        for rec in records:
+            cur.execute(
+                """
+                INSERT INTO hermes_media_objects (
+                    tenant_profile, session_id, event_id, object_sha256,
+                    status, gcs_uri, content_type, byte_size, summary_text
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (tenant_profile, object_sha256) DO UPDATE SET
+                    status = CASE
+                        WHEN hermes_media_objects.status = 'READY' THEN 'READY'
+                        ELSE EXCLUDED.status
+                    END,
+                    gcs_uri = COALESCE(hermes_media_objects.gcs_uri, EXCLUDED.gcs_uri)
+                """,
+                (
+                    self.tenant_profile,
+                    session_id,
+                    event_id,
+                    rec.object_sha256,
+                    rec.status,
+                    rec.gcs_uri,
+                    rec.content_type,
+                    rec.byte_size,
+                    rec.summary_text,
+                ),
+            )
+
+    # ------------------------------------------------------------------
+    # Fail-Closed Pre-Compress Checkpoint (Hermes API v2)
+    # ------------------------------------------------------------------
+    def commit_checkpoint(
+        self,
+        session_id: str,
+        messages: list[dict[str, Any]],
+        *,
+        agent_context: str = "primary",
+    ) -> str:
+        """Durably archive normalized transcript evidence before lossy compaction.
+
+        Idempotent: keyed on `(tenant_profile, session_id, transcript_sha256)` so
+        retries after a fail-closed block deduplicate cleanly.
+        """
+        gated_messages: list[dict[str, Any]] = []
+        media_records: list[MediaRecord] = []
+
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            cleaned_text, recs = extract_text_and_gate_message(
+                msg,
+                tenant_profile=self.tenant_profile,
+                max_inline_bytes=self._config.max_inline_media_bytes,
+                gcs_bucket=self._config.gcs_bucket,
+                gcs_prefix=self._config.gcs_prefix,
+                uploader=self._media_uploader,
+            )
+            media_records.extend(recs)
+            gated_messages.append(
+                {
+                    "role": msg.get("role", "user"),
+                    "content": cleaned_text,
+                }
+            )
+
+        canonical_payload = json.dumps(gated_messages, sort_keys=True, ensure_ascii=False)
+        transcript_sha256 = compute_sha256(canonical_payload)
+
+        with self._pool.transaction(self.tenant_profile) as cur:
+            cur.execute(
+                """
+                INSERT INTO hermes_checkpoints (
+                    tenant_profile, session_id, agent_context,
+                    transcript_sha256, message_count, payload
+                )
+                VALUES (%s, %s, %s, %s, %s, %s::jsonb)
+                ON CONFLICT (tenant_profile, session_id, transcript_sha256) DO UPDATE SET
+                    message_count = EXCLUDED.message_count
+                RETURNING checkpoint_id
+                """,
+                (
+                    self.tenant_profile,
+                    session_id,
+                    agent_context or "primary",
+                    transcript_sha256,
+                    len(gated_messages),
+                    canonical_payload,
+                ),
+            )
+            row = cur.fetchone()
+            checkpoint_id = str(row[0]) if row and row[0] else transcript_sha256[:16]
+
+            for rec in media_records:
+                cur.execute(
+                    """
+                    INSERT INTO hermes_media_objects (
+                        tenant_profile, session_id, object_sha256,
+                        status, gcs_uri, content_type, byte_size, summary_text
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (tenant_profile, object_sha256) DO NOTHING
+                    """,
+                    (
+                        self.tenant_profile,
+                        session_id,
+                        rec.object_sha256,
+                        rec.status,
+                        rec.gcs_uri,
+                        rec.content_type,
+                        rec.byte_size,
+                        rec.summary_text,
+                    ),
+                )
+
+        return checkpoint_id
+
+    # ------------------------------------------------------------------
+    # L0 Memory Mirror & Zero-GCS `$HERMES_HOME` File Sync
+    # ------------------------------------------------------------------
+    def mirror_memory_write(
+        self,
+        *,
+        action: str,
+        target: str,
+        content: str,
+        previous_content: str | None = None,
+    ) -> None:
+        normalized_target = "user" if str(target).lower() == "user" else "memory"
+        act = str(action).lower()
+
+        with self._pool.transaction(self.tenant_profile) as cur:
+            if previous_content:
+                prev_sha = compute_sha256(previous_content)
+                cur.execute(
+                    """
+                    UPDATE hermes_memory_entries
+                       SET is_active = FALSE, updated_at = clock_timestamp()
+                     WHERE tenant_profile = %s AND target = %s AND entry_sha256 = %s
+                    """,
+                    (self.tenant_profile, normalized_target, prev_sha),
+                )
+
+            if act in {"add", "patch", "replace"} and content:
+                entry_sha = compute_sha256(content)
+                cur.execute(
+                    """
+                    INSERT INTO hermes_memory_entries (
+                        tenant_profile, target, entry_sha256, content, is_active
+                    )
+                    VALUES (%s, %s, %s, %s, TRUE)
+                    ON CONFLICT (tenant_profile, target, entry_sha256) DO UPDATE SET
+                        is_active = TRUE,
+                        updated_at = clock_timestamp()
+                    """,
+                    (self.tenant_profile, normalized_target, entry_sha, content),
+                )
+            elif act == "remove" and content and not previous_content:
+                entry_sha = compute_sha256(content)
+                cur.execute(
+                    """
+                    UPDATE hermes_memory_entries
+                       SET is_active = FALSE, updated_at = clock_timestamp()
+                     WHERE tenant_profile = %s AND target = %s AND entry_sha256 = %s
+                    """,
+                    (self.tenant_profile, normalized_target, entry_sha),
+                )
+
+    def list_active_l0_memory(self) -> dict[str, list[str]]:
+        with self._pool.transaction(self.tenant_profile, read_only=True) as cur:
+            cur.execute(
+                """
+                SELECT target, content
+                  FROM hermes_memory_entries
+                 WHERE tenant_profile = %s AND is_active = TRUE
+                 ORDER BY updated_at ASC
+                """,
+                (self.tenant_profile,),
+            )
+            grouped: dict[str, list[str]] = {"memory": [], "user": []}
+            for row in cur.fetchall() or []:
+                tgt = str(row[0])
+                if tgt in grouped:
+                    grouped[tgt].append(str(row[1]))
+            return grouped
+
+    def sync_agent_files_to_db(self, hermes_home: str | Path) -> int:
+        """Persist small text config, memories, cron, and skills files (<=64 KB) to AlloyDB."""
+        root = Path(hermes_home).resolve()
+        if not root.is_dir():
+            return 0
+
+        candidates: list[Path] = []
+        for fname in SYNC_ROOT_FILES:
+            p = root / fname
+            if p.is_file():
+                candidates.append(p)
+        for subdir in SYNC_SUBDIRS:
+            d = root / subdir
+            if d.is_dir():
+                for p in d.rglob("*"):
+                    if p.is_file() and p.suffix.lower() in SYNC_ALLOWED_EXTS:
+                        candidates.append(p)
+
+        synced = 0
+        with self._pool.transaction(self.tenant_profile) as cur:
+            for path in candidates:
+                resolved = path.resolve()
+                try:
+                    rel_path = resolved.relative_to(root).as_posix()
+                except ValueError:
+                    continue
+                if rel_path.startswith("..") or rel_path.endswith(".env"):
+                    continue
+                raw_bytes = resolved.read_bytes()
+                if len(raw_bytes) > 65_536:
+                    logger.warning("Skipping %s (%d bytes > 64 KB Postgres text cap).", rel_path, len(raw_bytes))
+                    continue
+                try:
+                    text = raw_bytes.decode("utf-8")
+                except UnicodeDecodeError:
+                    continue
+
+                sha = compute_sha256(raw_bytes)
+                cur.execute(
+                    """
+                    INSERT INTO hermes_agent_files (
+                        tenant_profile, rel_path, content, content_sha256, byte_size, updated_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, clock_timestamp())
+                    ON CONFLICT (tenant_profile, rel_path) DO UPDATE SET
+                        content = EXCLUDED.content,
+                        content_sha256 = EXCLUDED.content_sha256,
+                        byte_size = EXCLUDED.byte_size,
+                        updated_at = clock_timestamp()
+                    WHERE hermes_agent_files.content_sha256 <> EXCLUDED.content_sha256
+                    """,
+                    (self.tenant_profile, rel_path, text, sha, len(raw_bytes)),
+                )
+                synced += 1
+
+        return synced
+
+    def hydrate_agent_files_from_db(self, hermes_home: str | Path) -> int:
+        """Hydrate persisted `$HERMES_HOME` text files from AlloyDB on container boot."""
+        root = Path(hermes_home).resolve()
+        root.mkdir(parents=True, exist_ok=True)
+        hydrated = 0
+
+        with self._pool.transaction(self.tenant_profile, read_only=True) as cur:
+            cur.execute(
+                """
+                SELECT rel_path, content
+                  FROM hermes_agent_files
+                 WHERE tenant_profile = %s
+                 ORDER BY rel_path ASC
+                """,
+                (self.tenant_profile,),
+            )
+            for row in cur.fetchall() or []:
+                rel_path, content = str(row[0]), str(row[1])
+                if rel_path.startswith("/") or ".." in Path(rel_path).parts:
+                    continue
+                dest = (root / rel_path).resolve()
+                try:
+                    dest.relative_to(root)
+                except ValueError:
+                    continue
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(content, encoding="utf-8")
+                hydrated += 1
+
+        return hydrated
+
+    # ------------------------------------------------------------------
+    # Hatchery's 4 Read-Only Agent Query Tools
+    # ------------------------------------------------------------------
+    def list_sessions(
+        self,
+        *,
+        platform: str | None = None,
+        after: str | None = None,
+        before: str | None = None,
+        title_contains: str | None = None,
+        limit: int = 25,
+    ) -> list[dict[str, Any]]:
+        clamped_limit = max(1, min(int(limit), 100))
+        after_dt = parse_time_bound(after)
+        before_dt = parse_time_bound(before)
+
+        clauses = ["tenant_profile = %s"]
+        params: list[Any] = [self.tenant_profile]
+
+        if platform:
+            clauses.append("platform = %s")
+            params.append(platform)
+        if after_dt:
+            clauses.append("last_active_at >= %s")
+            params.append(after_dt)
+        if before_dt:
+            clauses.append("started_at <= %s")
+            params.append(before_dt)
+        if title_contains:
+            clauses.append("(title ILIKE %s OR summary ILIKE %s)")
+            like_pat = f"%{title_contains}%"
+            params.extend([like_pat, like_pat])
+
+        params.append(clamped_limit)
+        sql = f"""
+            SELECT session_id, platform, title, model, message_count,
+                   parent_session_id, lineage_path::text AS lineage_path,
+                   summary, started_at, last_active_at
+              FROM hermes_sessions
+             WHERE {' AND '.join(clauses)}
+             ORDER BY last_active_at DESC
+             LIMIT %s
+        """
+        with self._pool.transaction(
+            self.tenant_profile,
+            read_only=True,
+            statement_timeout_ms=self._config.sql_query_timeout_ms,
+        ) as cur:
+            cur.execute(sql, tuple(params))
+            return _rows_to_dicts(cur)
+
+    def build_search_sql(
+        self,
+        *,
+        use_bm25: bool,
+        use_semantic: bool,
+        filter_clauses: list[str],
+    ) -> str:
+        """Build the PG 18 Reciprocal Rank Fusion (RRF) search query.
+
+        Enforces the AlloyDB `pg_textsearch` BM25 sign convention:
+        `<@>` returns NEGATIVE scores (more negative = better match), so we
+        ALWAYS filter `(content <@> %s) < 0` and order `ASC` (never `DESC`).
+        """
+        where_extra = (" AND " + " AND ".join(filter_clauses)) if filter_clauses else ""
+
+        ctes: list[str] = []
+        unions: list[str] = []
+        rrf_terms: list[str] = []
+        joins: list[str] = []
+
+        # Channel 1: Full-text tsvector / RUM phrase & keyword relevance
+        ctes.append(
+            f"""
+            fts AS (
+                SELECT event_id,
+                       ROW_NUMBER() OVER (
+                           ORDER BY ts_rank_cd(tsv_content, websearch_to_tsquery('english', %(query)s)) DESC,
+                                    created_at DESC
+                       ) AS rnk
+                  FROM hermes_events
+                 WHERE tenant_profile = %(tenant)s
+                   AND tsv_content @@ websearch_to_tsquery('english', %(query)s)
+                   {where_extra}
+                 LIMIT 30
+            )
+            """
+        )
+        unions.append("SELECT event_id FROM fts")
+        rrf_terms.append("COALESCE(1.0 / (60 + fts.rnk), 0.0)")
+        joins.append("LEFT JOIN fts USING (event_id)")
+
+        # Channel 2: pg_trgm fuzzy entity / identifier / typo-tolerant match
+        ctes.append(
+            f"""
+            trgm AS (
+                SELECT event_id,
+                       ROW_NUMBER() OVER (ORDER BY similarity(content, %(query)s) DESC, created_at DESC) AS rnk
+                  FROM hermes_events
+                 WHERE tenant_profile = %(tenant)s
+                   AND content %% %(query)s
+                   {where_extra}
+                 LIMIT 25
+            )
+            """
+        )
+        unions.append("SELECT event_id FROM trgm")
+        rrf_terms.append("COALESCE(1.0 / (60 + trgm.rnk), 0.0)")
+        joins.append("LEFT JOIN trgm USING (event_id)")
+
+        # Channel 3 (AlloyDB Express PG 18): pg_textsearch BM25 (<@> ASC!)
+        if use_bm25:
+            ctes.append(
+                f"""
+                bm25 AS (
+                    SELECT event_id,
+                           ROW_NUMBER() OVER (ORDER BY (content <@> %(query)s) ASC) AS rnk
+                      FROM hermes_events
+                     WHERE tenant_profile = %(tenant)s
+                       AND (content <@> %(query)s) < 0
+                       {where_extra}
+                     ORDER BY (content <@> %(query)s) ASC
+                     LIMIT 30
+                )
+                """
+            )
+            unions.append("SELECT event_id FROM bm25")
+            rrf_terms.append("COALESCE(1.0 / (60 + bm25.rnk), 0.0)")
+            joins.append("LEFT JOIN bm25 USING (event_id)")
+
+        # Channel 4 (Optional): Semantic cosine vector search (exact <=> or ScaNN)
+        if use_semantic:
+            ctes.append(
+                f"""
+                qvec AS MATERIALIZED (
+                    SELECT google_ml.embedding(%(embed_model)s, %(query)s)::vector(768) AS vec
+                ),
+                sem AS (
+                    SELECT event_id,
+                           ROW_NUMBER() OVER (ORDER BY embedding <=> (SELECT vec FROM qvec) ASC) AS rnk
+                      FROM hermes_events
+                     WHERE tenant_profile = %(tenant)s
+                       AND embedding IS NOT NULL
+                       {where_extra}
+                     ORDER BY embedding <=> (SELECT vec FROM qvec) ASC
+                     LIMIT 25
+                )
+                """
+            )
+            unions.append("SELECT event_id FROM sem")
+            rrf_terms.append("COALESCE(1.0 / (60 + sem.rnk), 0.0)")
+            joins.append("LEFT JOIN sem USING (event_id)")
+
+        return f"""
+            WITH {', '.join(ctes)},
+            union_ids AS (
+                {' UNION '.join(unions)}
+            )
+            SELECT e.event_id::text AS event_id,
+                   e.session_id,
+                   e.seq_no,
+                   e.role,
+                   e.tool_name,
+                   e.created_at,
+                   left(e.content, %(snippet_chars)s) AS snippet,
+                   ({' + '.join(rrf_terms)}) AS rrf_score
+              FROM union_ids u
+              JOIN hermes_events e USING (event_id)
+              {' '.join(joins)}
+             ORDER BY rrf_score DESC, e.created_at DESC
+             LIMIT %(limit)s
+        """
+
+    def search_events(
+        self,
+        query: str,
+        *,
+        session_id: str | None = None,
+        exclude_session_ids: list[str] | None = None,
+        role: str | None = None,
+        tool_name: str | None = None,
+        after: str | None = None,
+        before: str | None = None,
+        limit: int = 15,
+        snippet_chars: int = 500,
+    ) -> list[dict[str, Any]]:
+        if not query or not query.strip():
+            return []
+
+        clamped_limit = max(1, min(int(limit), 50))
+        clamped_snippet = max(100, min(int(snippet_chars), 4000))
+        after_dt = parse_time_bound(after)
+        before_dt = parse_time_bound(before)
+
+        filter_clauses: list[str] = []
+        params: dict[str, Any] = {
+            "tenant": self.tenant_profile,
+            "query": query.strip(),
+            "embed_model": self._config.embedding_model,
+            "limit": clamped_limit,
+            "snippet_chars": clamped_snippet,
+        }
+
+        if session_id:
+            filter_clauses.append("session_id = %(session_id)s")
+            params["session_id"] = session_id
+        if exclude_session_ids:
+            filter_clauses.append("NOT (session_id = ANY(%(exclude_sids)s))")
+            params["exclude_sids"] = list(exclude_session_ids)
+        if role:
+            filter_clauses.append("role = %(role)s")
+            params["role"] = role
+        if tool_name:
+            filter_clauses.append("tool_name = %(tool_name)s")
+            params["tool_name"] = tool_name
+        if after_dt:
+            filter_clauses.append("created_at >= %(after_dt)s")
+            params["after_dt"] = after_dt
+        if before_dt:
+            filter_clauses.append("created_at <= %(before_dt)s")
+            params["before_dt"] = before_dt
+
+        # Try full AlloyDB PG 18 hybrid channels first; gracefully degrade if
+        # `pg_textsearch` or `google_ml_integration` isn't active yet.
+        attempts = [
+            (self._config.enable_bm25, self._config.enable_embeddings),
+            (False, False),
+        ]
+        last_exc: Exception | None = None
+        for use_bm25, use_sem in attempts:
+            sql = self.build_search_sql(
+                use_bm25=use_bm25,
+                use_semantic=use_sem,
+                filter_clauses=filter_clauses,
+            )
+            try:
+                with self._pool.transaction(
+                    self.tenant_profile,
+                    read_only=True,
+                    statement_timeout_ms=self._config.sql_query_timeout_ms,
+                ) as cur:
+                    cur.execute(sql, params)
+                    return _rows_to_dicts(cur)
+            except Exception as exc:
+                last_exc = exc
+                if not use_bm25 and not use_sem:
+                    raise
+                logger.debug("Hybrid channel unavailable (%s); falling back to FTS+trgm.", exc)
+
+        if last_exc:
+            raise last_exc
+        return []
+
+    def read_window(
+        self,
+        session_id: str,
+        *,
+        around_seq_no: int | None = None,
+        before: int = 5,
+        after: int = 10,
+        start_seq_no: int | None = None,
+        limit: int = 30,
+    ) -> dict[str, Any]:
+        """Return verbatim chronological events from a session (no summarization)."""
+        clamped_limit = max(1, min(int(limit), 100))
+
+        with self._pool.transaction(
+            self.tenant_profile,
+            read_only=True,
+            statement_timeout_ms=self._config.sql_query_timeout_ms,
+        ) as cur:
+            cur.execute(
+                """
+                SELECT session_id, platform, title, model, message_count,
+                       parent_session_id, lineage_path::text AS lineage_path,
+                       summary, started_at, last_active_at
+                  FROM hermes_sessions
+                 WHERE tenant_profile = %s AND session_id = %s
+                """,
+                (self.tenant_profile, session_id),
+            )
+            sess_rows = _rows_to_dicts(cur)
+            session_info = sess_rows[0] if sess_rows else None
+
+            if around_seq_no is not None:
+                lo = max(1, int(around_seq_no) - max(0, int(before)))
+                hi = int(around_seq_no) + max(0, int(after))
+                cur.execute(
+                    """
+                    SELECT event_id::text AS event_id, seq_no, turn_number, role,
+                           author_name, tool_name, tool_call_id, content, tool_calls, created_at
+                      FROM hermes_events
+                     WHERE tenant_profile = %s
+                       AND session_id = %s
+                       AND seq_no BETWEEN %s AND %s
+                     ORDER BY seq_no ASC
+                     LIMIT %s
+                    """,
+                    (self.tenant_profile, session_id, lo, hi, clamped_limit),
+                )
+            else:
+                start = max(1, int(start_seq_no or 1))
+                cur.execute(
+                    """
+                    SELECT event_id::text AS event_id, seq_no, turn_number, role,
+                           author_name, tool_name, tool_call_id, content, tool_calls, created_at
+                      FROM hermes_events
+                     WHERE tenant_profile = %s
+                       AND session_id = %s
+                       AND seq_no >= %s
+                     ORDER BY seq_no ASC
+                     LIMIT %s
+                    """,
+                    (self.tenant_profile, session_id, start, clamped_limit),
+                )
+            events = _rows_to_dicts(cur)
+
+        return {
+            "session": session_info,
+            "events": events,
+            "returned_count": len(events),
+        }
+
+    def run_read_only_sql(self, sql: str, *, max_rows: int | None = None) -> dict[str, Any]:
+        """Execute an agent-authored read-only SQL query inside RLS + READ ONLY tx."""
+        row_cap = max_rows or self._config.sql_query_max_rows
+        wrapped_sql = validate_read_only_sql(sql, max_rows=row_cap)
+
+        with self._pool.transaction(
+            self.tenant_profile,
+            read_only=True,
+            statement_timeout_ms=self._config.sql_query_timeout_ms,
+        ) as cur:
+            cur.execute(wrapped_sql)
+            rows = _rows_to_dicts(cur)
+
+        return {
+            "row_count": len(rows),
+            "truncated_at": row_cap if len(rows) >= row_cap else None,
+            "rows": rows,
+        }
