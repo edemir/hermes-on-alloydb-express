@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -326,6 +327,8 @@ class AlloyDBLedger:
                 if event_id:
                     inserted += 1
                     self._record_media_objects(cur, session_id=session_id, event_id=event_id, records=media_records)
+                    if self._config.enable_embeddings and text.strip():
+                        self._try_embed_event(cur, event_id=event_id)
 
             if inserted > 0:
                 cur.execute(
@@ -342,6 +345,59 @@ class AlloyDBLedger:
                 )
 
         return inserted
+
+    def _try_embed_event(self, cur: Any, *, event_id: str) -> bool:
+        """Compute and store vector(768) embedding via AlloyDB google_ml.embedding inside a SAVEPOINT.
+
+        Non-fatal: if `google_ml_integration` or Vertex AI embedding quota is unavailable,
+        rolls back only the savepoint so verbatim raw event persistence is never lost.
+        """
+        try:
+            cur.execute("SAVEPOINT hermes_embed_sp")
+            cur.execute(
+                """
+                UPDATE hermes_events
+                   SET embedding = google_ml.embedding(%s, left(content, 8000))::vector(768)
+                 WHERE event_id = %s
+                   AND embedding IS NULL
+                   AND length(trim(content)) > 0
+                """,
+                (self._config.embedding_model, event_id),
+            )
+            cur.execute("RELEASE SAVEPOINT hermes_embed_sp")
+            return True
+        except Exception as exc:
+            try:
+                cur.execute("ROLLBACK TO SAVEPOINT hermes_embed_sp")
+                cur.execute("RELEASE SAVEPOINT hermes_embed_sp")
+            except Exception:
+                pass
+            logger.debug("In-DB google_ml.embedding skipped for event %s: %s", event_id, exc)
+            return False
+
+    def backfill_missing_embeddings(self, *, limit: int = 200) -> int:
+        """Backfill NULL vector(768) embeddings on existing `hermes_events` rows via AlloyDB google_ml."""
+        clamped = max(1, min(int(limit), 2000))
+        with self._pool.transaction() as cur:
+            cur.execute(
+                """
+                WITH target AS (
+                    SELECT event_id
+                      FROM hermes_events
+                     WHERE embedding IS NULL
+                       AND length(trim(content)) > 0
+                     ORDER BY created_at DESC
+                     LIMIT %s
+                )
+                UPDATE hermes_events e
+                   SET embedding = google_ml.embedding(%s, left(e.content, 8000))::vector(768)
+                  FROM target t
+                 WHERE e.event_id = t.event_id
+                RETURNING e.event_id
+                """,
+                (clamped, self._config.embedding_model),
+            )
+            return len(cur.fetchall() or [])
 
     def _record_media_objects(
         self,
@@ -809,6 +865,7 @@ class AlloyDBLedger:
                 ),
                 sem AS (
                     SELECT event_id,
+                           (embedding <=> (SELECT vec FROM qvec)) AS cosine_dist,
                            ROW_NUMBER() OVER (ORDER BY embedding <=> (SELECT vec FROM qvec) ASC) AS rnk
                       FROM hermes_events
                      WHERE embedding IS NOT NULL
@@ -822,6 +879,14 @@ class AlloyDBLedger:
             rrf_terms.append("COALESCE(1.0 / (60 + sem.rnk), 0.0)")
             joins.append("LEFT JOIN sem USING (event_id)")
 
+        bm25_rank_expr = "bm25.rnk" if use_bm25 else "NULL::bigint"
+        sem_rank_expr = "sem.rnk" if use_semantic else "NULL::bigint"
+        sem_dist_expr = (
+            "round(sem.cosine_dist::numeric, 4)::double precision"
+            if use_semantic
+            else "NULL::double precision"
+        )
+
         return f"""
             WITH {', '.join(ctes)},
             union_ids AS (
@@ -834,7 +899,12 @@ class AlloyDBLedger:
                    e.tool_name,
                    e.created_at,
                    left(e.content, %(snippet_chars)s) AS snippet,
-                   ({' + '.join(rrf_terms)}) AS rrf_score
+                   ({' + '.join(rrf_terms)}) AS rrf_score,
+                   fts.rnk AS fts_rank,
+                   trgm.rnk AS trgm_rank,
+                   {bm25_rank_expr} AS bm25_rank,
+                   {sem_rank_expr} AS semantic_rank,
+                   {sem_dist_expr} AS semantic_distance
               FROM union_ids u
               JOIN hermes_events e USING (event_id)
               {' '.join(joins)}
@@ -842,7 +912,16 @@ class AlloyDBLedger:
              LIMIT %(limit)s
         """
 
-    def search_events(
+    @staticmethod
+    def _channels_for(use_bm25: bool, use_semantic: bool) -> list[str]:
+        channels = ["fts", "trgm"]
+        if use_bm25:
+            channels.append("bm25")
+        if use_semantic:
+            channels.append("semantic")
+        return channels
+
+    def search_events_detailed(
         self,
         query: str,
         *,
@@ -854,10 +933,20 @@ class AlloyDBLedger:
         before: str | None = None,
         limit: int = 15,
         snippet_chars: int = 500,
-    ) -> list[dict[str, Any]]:
+    ) -> dict[str, Any]:
+        """Run PG 18 hybrid RRF search and return hits plus active channel telemetry."""
+        requested = self._channels_for(self._config.enable_bm25, self._config.enable_embeddings)
         if not query or not query.strip():
-            return []
+            return {
+                "hits": [],
+                "count": 0,
+                "channels_requested": requested,
+                "channels_used": [],
+                "fallback_reasons": [],
+                "elapsed_ms": 0.0,
+            }
 
+        t0 = time.perf_counter()
         clamped_limit = max(1, min(int(limit), 50))
         clamped_snippet = max(100, min(int(snippet_chars), 4000))
         after_dt = parse_time_bound(after)
@@ -890,14 +979,27 @@ class AlloyDBLedger:
             filter_clauses.append("created_at <= %(before_dt)s")
             params["before_dt"] = before_dt
 
-        # Try full AlloyDB PG 18 hybrid channels first; gracefully degrade if
-        # `pg_textsearch` or `google_ml_integration` isn't active yet.
-        attempts = [
+        # Try full AlloyDB PG 18 hybrid channels first; degrade one capability at a time
+        # so exact `<=>` semantic vector search stays active on <2,000-row tables even
+        # before the cardinality-gated BM25 index exists.
+        raw_attempts: list[tuple[bool, bool]] = [
             (self._config.enable_bm25, self._config.enable_embeddings),
-            (False, False),
         ]
+        if self._config.enable_embeddings:
+            raw_attempts.append((False, True))
+        if self._config.enable_bm25:
+            raw_attempts.append((True, False))
+        raw_attempts.append((False, False))
+
+        attempts: list[tuple[bool, bool]] = []
+        for pair in raw_attempts:
+            if pair not in attempts:
+                attempts.append(pair)
+
+        fallback_reasons: list[str] = []
         last_exc: Exception | None = None
         for use_bm25, use_sem in attempts:
+            channels = self._channels_for(use_bm25, use_sem)
             sql = self.build_search_sql(
                 use_bm25=use_bm25,
                 use_semantic=use_sem,
@@ -909,16 +1011,75 @@ class AlloyDBLedger:
                     statement_timeout_ms=self._config.sql_query_timeout_ms,
                 ) as cur:
                     cur.execute(sql, params)
-                    return _rows_to_dicts(cur)
+                    rows = _rows_to_dicts(cur)
+
+                for row in rows:
+                    matched = [
+                        ch
+                        for ch, col in (
+                            ("fts", "fts_rank"),
+                            ("trgm", "trgm_rank"),
+                            ("bm25", "bm25_rank"),
+                            ("semantic", "semantic_rank"),
+                        )
+                        if row.get(col) is not None
+                    ]
+                    if matched or any(k in row for k in ("fts_rank", "trgm_rank", "bm25_rank", "semantic_rank")):
+                        row["matched_channels"] = matched
+
+                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                return {
+                    "hits": rows,
+                    "count": len(rows),
+                    "channels_requested": requested,
+                    "channels_used": channels,
+                    "fallback_reasons": fallback_reasons,
+                    "elapsed_ms": elapsed_ms,
+                }
             except Exception as exc:
                 last_exc = exc
                 if not use_bm25 and not use_sem:
                     raise
-                logger.debug("Hybrid channel unavailable (%s); falling back to FTS+trgm.", exc)
+                reason = f"{'+'.join(channels)}: {str(exc).splitlines()[0][:160]}"
+                fallback_reasons.append(reason)
+                logger.debug("Hybrid channel set %s unavailable (%s); trying next fallback.", channels, exc)
 
         if last_exc:
             raise last_exc
-        return []
+        return {
+            "hits": [],
+            "count": 0,
+            "channels_requested": requested,
+            "channels_used": [],
+            "fallback_reasons": fallback_reasons,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+    def search_events(
+        self,
+        query: str,
+        *,
+        session_id: str | None = None,
+        exclude_session_ids: list[str] | None = None,
+        role: str | None = None,
+        tool_name: str | None = None,
+        after: str | None = None,
+        before: str | None = None,
+        limit: int = 15,
+        snippet_chars: int = 500,
+    ) -> list[dict[str, Any]]:
+        """Run PG 18 hybrid RRF search and return the matching event rows."""
+        return self.search_events_detailed(
+            query,
+            session_id=session_id,
+            exclude_session_ids=exclude_session_ids,
+            role=role,
+            tool_name=tool_name,
+            after=after,
+            before=before,
+            limit=limit,
+            snippet_chars=snippet_chars,
+        )["hits"]
 
     def read_window(
         self,

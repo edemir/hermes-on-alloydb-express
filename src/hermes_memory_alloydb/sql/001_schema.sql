@@ -31,6 +31,13 @@ EXCEPTION WHEN OTHERS THEN
     RAISE NOTICE 'vector extension not installed; semantic embedding column omitted/disabled: %', SQLERRM;
 END $$;
 
+DO $$
+BEGIN
+    CREATE EXTENSION IF NOT EXISTS google_ml_integration;
+EXCEPTION WHEN OTHERS THEN
+    RAISE NOTICE 'google_ml_integration extension not installed; in-DB google_ml.embedding disabled: %', SQLERRM;
+END $$;
+
 -- ============================================================================
 -- 1. Sessions (L1 signposts + compaction/subagent lineage via ltree)
 -- ============================================================================

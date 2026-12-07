@@ -1,7 +1,7 @@
 # ============================================================================
 # Minimal Terraform Blueprint — Hermes Agent on AlloyDB Express (PG 18)
 #
-# 12 resource blocks, zero local-exec, zero Secret Manager passwords, zero GCS:
+# 13 resource blocks, zero local-exec, zero Secret Manager passwords, zero GCS:
 #   - Dedicated AlloyDB Express cluster -> Zonal 1-CPU PSC primary + IAM user
 #   - Deterministic PSC forwarding rule + private Cloud DNS A record
 #   - 1 Service Account (AlloyDB IAM + Vertex AI Gemini 4 Neon)
@@ -24,6 +24,7 @@ locals {
   db_role_urlenc = replace(local.db_role, "@", "%40")
   instance_uri   = "projects/${var.project_id}/locations/${var.region}/clusters/${var.cluster_id}/instances/primary"
   iap_sa         = "service-${data.google_project.current.number}@gcp-sa-iap.iam.gserviceaccount.com"
+  alloydb_sa     = "service-${data.google_project.current.number}@gcp-sa-alloydb.iam.gserviceaccount.com"
   dns_zone_name  = var.create_private_dns_zone ? google_dns_managed_zone.psc[0].name : var.existing_private_dns_zone_name
   psc_dns_raw    = google_alloydb_instance.primary.psc_instance_config[0].psc_dns_name
   psc_dns_fqdn   = endswith(local.psc_dns_raw, ".") ? local.psc_dns_raw : "${local.psc_dns_raw}."
@@ -73,6 +74,13 @@ resource "google_project_iam_member" "hermes_roles" {
   project  = var.project_id
   role     = each.value
   member   = "serviceAccount:${google_service_account.hermes.email}"
+}
+
+resource "google_project_iam_member" "alloydb_vertex" {
+  project    = var.project_id
+  role       = "roles/aiplatform.user"
+  member     = "serviceAccount:${local.alloydb_sa}"
+  depends_on = [google_project_service.apis["alloydb.googleapis.com"]]
 }
 
 # 3. AlloyDB Express Zonal 1-CPU PSC Primary + IAM Database User
@@ -212,6 +220,10 @@ resource "google_cloud_run_v2_service" "hermes" {
       }
       env {
         name  = "HERMES_ALLOYDB_APPLY_SCHEMA"
+        value = "true"
+      }
+      env {
+        name  = "HERMES_ALLOYDB_ENABLE_EMBEDDINGS"
         value = "true"
       }
       env {

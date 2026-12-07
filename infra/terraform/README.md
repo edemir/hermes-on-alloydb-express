@@ -1,6 +1,6 @@
 # Minimal Auditable Terraform Blueprint — Hermes on AlloyDB Express
 
-**12 resource blocks, zero `local-exec` hooks, zero third-party registries, zero manual migration step.**
+**13 resource blocks, zero `local-exec` hooks, zero third-party registries, zero manual migration step.**
 Build the container from source in your own project, audit everything with `terraform plan`, run `terraform apply`, and open the printed URL.
 
 ## Prerequisites

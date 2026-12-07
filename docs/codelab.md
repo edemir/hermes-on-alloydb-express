@@ -26,7 +26,7 @@ This codelab upgrades every layer of that architecture using the `hermes-on-allo
 | **Authentication** | Static `admin` Basic Auth password in Secret Manager | **True Google Cloud IAP Single Sign-On** + in-container ES256 JWT verification (`iap_proxy.py`) + ephemeral per-boot token |
 | **Agent Memory Recall** | Local SQLite FTS only | **4 Bitter-Lesson PG 18 tools** (`alloydb_list_sessions`, `alloydb_search_events` BM25/FTS/trigram RRF, `alloydb_read_window`, read-only `alloydb_sql_query`) |
 | **Compaction Safety** | Best-effort local compaction | **Fail-closed API v2 checkpoints** (`compression.checkpoint_required: true`) committed to AlloyDB Express before any lossy compaction |
-| **Supply Chain & IaC** | Imperative `gcloud` + external config files | **Build from source** in your own project (`@sha256` digest) + auditable **12-resource pure-HCL Terraform blueprint** (zero `local-exec`) |
+| **Supply Chain & IaC** | Imperative `gcloud` + external config files | **Build from source** in your own project (`@sha256` digest) + auditable **13-resource pure-HCL Terraform blueprint** (zero `local-exec`) |
 
 ### Architecture
 
@@ -52,7 +52,7 @@ flowchart LR
 * How the **Bitter-Lesson raw event ledger** replaces lossy ingestion-time memory extraction with lossless PostgreSQL 18 storage and agent-driven search/SQL tools.
 * How to keep **AlloyDB Express scale-to-zero safe** (`pool_min=0`, `connect_timeout=35s`, and zero-SQL `/_iap_proxy/alive` health probes).
 * How to wire **true zero-password Google Cloud IAP SSO** in front of a WebSocket SPA without a second login prompt.
-* How to deploy and cleanly tear down the entire stack with an auditable 12-resource Terraform blueprint.
+* How to deploy and cleanly tear down the entire stack with an auditable 13-resource Terraform blueprint.
 
 ---
 
@@ -278,10 +278,10 @@ Wait until `STATE` displays `READY` before continuing to Step 6.
 
 ---
 
-## Audit and Apply the Minimal 12-Resource Terraform Blueprint
+## Audit and Apply the Minimal 13-Resource Terraform Blueprint
 Duration: 07:00
 
-Why should anyone trust a black-box deployment script? You shouldn't have to. Everything else in this stack lives in a single, 315-line pure-HCL file (`infra/terraform/main.tf`) with **12 resource blocks**, **zero `local-exec` shell hooks**, **zero third-party Terraform modules**, and **zero Secret Manager passwords**.
+Why should anyone trust a black-box deployment script? You shouldn't have to. Everything else in this stack lives in a single, pure-HCL file (`infra/terraform/main.tf`) with **13 resource blocks**, **zero `local-exec` shell hooks**, **zero third-party Terraform modules**, and **zero Secret Manager passwords**.
 
 ### 1. Create `terraform.tfvars`
 
@@ -311,14 +311,14 @@ terraform plan
 
 Before applying, audit the plan output against these security and scale-to-zero invariants:
 
-* **1 dedicated runtime Service Account (`sa-hermes-alloydb`)** granted only `roles/alloydb.client`, `roles/alloydb.databaseUser`, and `roles/aiplatform.user`.
+* **1 dedicated runtime Service Account (`sa-hermes-alloydb`)** granted only `roles/alloydb.client`, `roles/alloydb.databaseUser`, and `roles/aiplatform.user`, plus `roles/aiplatform.user` on the AlloyDB service agent so in-database `google_ml.embedding('gemini-embedding-001', ...)` works out of the box.
 * **AlloyDB Express primary instance** (`ZONAL`, `cpu_count = 1`, PSC `allowed_consumer_projects` restricted to your project number, `alloydb.iam_authentication = on`, `google_ml_integration.enable_model_support = on`, `google_ml_integration.enable_ai_query_engine = on`).
 * **Deterministic Private Service Connect plumbing**: internal IP (`google_compute_address`), PSC forwarding rule (`google_compute_forwarding_rule`), and private Cloud DNS A record for `<region>.alloydb-psc.goog.`.
 * **Cloud Run Gen2 Service (`hermes-alloydb`)**:
   * `min_instance_count = 0`, `max_instance_count = 10`, `execution_environment = EXECUTION_ENVIRONMENT_GEN2`.
   * `cpu_idle = false` and `startup_cpu_boost = true` (keeps Hermes's WebSocket event loop responsive while a request or browser tab is open, while still scaling to zero when idle).
   * `iap_enabled = true` + `google_iap_web_cloud_run_service_iam_member.owner` granting `roles/iap.httpsResourceAccessor` **only** to `user:${OWNER_EMAIL}`.
-  * `HERMES_ALLOYDB_APPLY_SCHEMA = "true"` so the first container boot idempotently applies `001_schema.sql` (no separate migration job needed).
+  * `HERMES_ALLOYDB_APPLY_SCHEMA = "true"` and `HERMES_ALLOYDB_ENABLE_EMBEDDINGS = "true"` so the first boot idempotently applies `001_schema.sql` and populates `vector(768)` embeddings on turn writes.
   * Startup and liveness probes hitting `GET /_iap_proxy/alive` (checks loopback TCP `:9120` only — **zero SQL queries** so AlloyDB Express auto-pauses cleanly after 15 minutes).
   * Sidecar `alloydb-auth-proxy` running with `--psc --auto-iam-authn --address=127.0.0.1 --port=5432`.
 
@@ -339,8 +339,8 @@ echo "Hermes Webapp URL: ${SERVICE_URL}"
 
 ---
 
-## Sign In via Google Cloud IAP SSO and Chat with Gemini 4 Neon
-Duration: 05:00
+## Sign In via Google Cloud IAP SSO and Verify Hybrid Search
+Duration: 06:00
 
 ### 1. Open the Hermes Webapp (zero passwords)
 
@@ -354,43 +354,62 @@ Duration: 05:00
 
 ### 2. Record durable facts in your first conversation
 
-In the Hermes Webapp chat input, send a prompt containing concrete details you can later search and query:
+In the Hermes Webapp chat input, send a prompt containing concrete details (including a specific drink preference for a zero-keyword-overlap semantic test next):
 
 ```text
-Remember these project details for Project Aurora:
-- Launch codename: Project Aurora
+Remember these details for our Q3 launch (do NOT add them to MEMORY.md yet — just reply and confirm):
+- Launch codename: Project Aurora-842
 - Target region: us-west1 on AlloyDB Express PostgreSQL 18
 - Monthly budget cap: $450
 - Decision owner: Alex Rivera
-Confirm once saved and tell me which model and memory provider you are running on.
+- Morning fuel: oat milk cortado
 ```
 
-Hermes responds using **Gemini 4 Neon on Vertex AI**, appends the verbatim user and assistant turns asynchronously into `hermes_sessions` and `hermes_events` (zero LLM extraction calls on write), and mirrors any L0 `MEMORY.md` updates into `hermes_memory_entries`.
+Hermes responds using **Gemini 4 Neon on Vertex AI**, appends the verbatim turns asynchronously into `hermes_sessions` and `hermes_events`, and computes in-database `vector(768)` embeddings via `google_ml.embedding('gemini-embedding-001', ...)` inside a non-fatal PostgreSQL `SAVEPOINT`.
 
-### 3. Test the 4 Bitter-Lesson AlloyDB Express tools
+### 3. Trigger and observe AlloyDB Express Hybrid Search (UI + Cloud Logging)
 
-Now exercise Hermes's direct PostgreSQL 18 recall and analytics tools from the chat:
+Click **New Chat** in the Hermes Webapp (so the previous chat is outside the active context window), then test three distinct retrieval paths:
 
-1. **Hybrid search & session listing:**
+1. **Zero-keyword-overlap semantic recall (`semantic` channel):**
 
 ```text
-Use your alloydb_list_sessions and alloydb_search_events tools to search my raw event ledger for "Aurora" and report the exact session_id and matching event snippet.
+What is my preferred morning beverage? Search your AlloyDB ledger and report the channels_used, matched_channels, rrf_score, and semantic_distance from the tool result.
 ```
 
-2. **Read-only SQL analytics (`alloydb_sql_query`):**
+Expand the **`alloydb_search_events`** tool card in the Hermes Webapp UI: you will see `channels_used: ["fts", "trgm", "semantic"]` (or `["fts", "trgm", "bm25", "semantic"]` once `>= 2,000` rows activate BM25), `matched_channels: ["semantic"]`, and a `semantic_distance` score matching *"oat milk cortado"* with zero shared keywords!
+
+2. **Typo-tolerant fuzzy + lexical recall (`trgm` + `fts` + `semantic` RRF):**
 
 ```text
-Use alloydb_sql_query to run a PostgreSQL query counting rows in hermes_events grouped by role, along with the latest created_at timestamp.
+Search my AlloyDB ledger for "Auroa-842" (intentional typo) and show the matched_channels and rrf_score.
 ```
 
-3. **Verify defense-in-depth SQL write protection:**
+3. **Read-only SQL analytics & write-blocking (`alloydb_sql_query`):**
 
 ```text
-Try calling alloydb_sql_query with: DELETE FROM hermes_events;
-Tell me the exact error returned.
+Use alloydb_sql_query to count rows in hermes_events grouped by role, plus how many rows have non-null embeddings. Then try calling alloydb_sql_query with: DELETE FROM hermes_events; and tell me the exact error returned.
 ```
 
-You should see Hermes report that `sql_guard.py` immediately rejected the non-read-only statement before it even reached PostgreSQL (and even if bypassed, `alloydb_sql_query` executes inside `SET LOCAL TRANSACTION READ ONLY`).
+You will see the read-only aggregate succeed while `DELETE FROM hermes_events` is immediately blocked by `sql_guard.py` (before touching PostgreSQL, backed by `SET LOCAL TRANSACTION READ ONLY`).
+
+4. **Observe every AlloyDB tool call in Cloud Logging:**
+
+```bash
+gcloud logging read \
+  "resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"${SERVICE_NAME}\" AND textPayload:\"[alloydb-tool]\"" \
+  --project="${PROJECT_ID}" \
+  --limit=15 \
+  --format="value(timestamp,textPayload)"
+```
+
+Look for structured `[alloydb-tool]` lines proving live execution:
+
+```text
+[alloydb-tool] alloydb_search_events query='morning beverage' channels=fts,trgm,semantic hits=2 elapsed_ms=148.3 fallbacks=1
+[alloydb-tool] alloydb_sql_query rows=2 elapsed_ms=11.4
+[alloydb-tool] alloydb_sql_query BLOCKED: Only SELECT or WITH read-only queries are permitted.
+```
 
 ---
 
@@ -500,7 +519,7 @@ Congratulations! You deployed **Hermes Agent** on **Cloud Run Gen2** backed by *
 * **Zero-GCS-FUSE stateful agents on Cloud Run Gen2:** How to persist canonical transcripts, fail-closed API v2 checkpoints, and `<= 64 KB` config/skills in AlloyDB Express while rebuilding Hermes's disposable `/tmp/hermes/state.db` sidebar cache cleanly on cold boot.
 * **True zero-password IAP SSO:** How to pair native Cloud Run IAP with in-container ES256 JWT verification (`iap_proxy.py`) and an ephemeral per-boot loopback token.
 * **The Bitter Lesson for Agent Memory:** Why storing an append-only raw event ledger with zero LLM calls on write and giving Gemini 4 Neon direct hybrid search (`alloydb_search_events`) and read-only SQL (`alloydb_sql_query`) is lossless, cheaper, and scales with model capability.
-* **Auditable scale-to-zero operations:** How to build digest-pinned containers from source, deploy with a minimal 12-resource Terraform blueprint, and keep idle database connections at zero so AlloyDB Express auto-pauses cleanly.
+* **Auditable scale-to-zero operations:** How to build digest-pinned containers from source, deploy with a minimal 13-resource Terraform blueprint, and keep idle database connections at zero so AlloyDB Express auto-pauses cleanly.
 
 ### Next steps
 

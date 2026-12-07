@@ -117,6 +117,7 @@ def run_live_smoke(
             return {
                 "status": "PASSED",
                 "run_id": run_id,
+                "search_channels_used": search_res.get("channels_used", []),
                 "checkpoint_marker": cp1,
                 "synced_files": synced,
                 "hydrated_files": hydrated,

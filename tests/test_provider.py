@@ -97,9 +97,14 @@ class FakeCursor:
                 ("created_at",),
                 ("snippet",),
                 ("rrf_score",),
+                ("fts_rank",),
+                ("trgm_rank",),
+                ("bm25_rank",),
+                ("semantic_rank",),
+                ("semantic_distance",),
             ]
             self._rows = [
-                ("ev-1", "sess-1", 2, "assistant", None, "2026-12-07T00:05:00Z", "Blue Bottle latte", 0.032)
+                ("ev-1", "sess-1", 2, "assistant", None, "2026-12-07T00:05:00Z", "Blue Bottle latte", 0.032, 1, 2, None, None, None)
             ]
             return
 
@@ -489,6 +494,124 @@ class TestAlloyDBMemoryProvider(unittest.TestCase):
             )
             self.assertEqual((s2, m2), (0, 0))
             self.assertEqual(len(fake_store.messages.batches["sess-1"]), 2)
+
+    def test_hybrid_search_degradation_preserves_semantic_and_emits_telemetry(self) -> None:
+        from hermes_memory_alloydb.config import AlloyDBConfig
+        from hermes_memory_alloydb.db import AlloyDBPool
+        from hermes_memory_alloydb.ledger import AlloyDBLedger
+
+        class NoBM25Cursor(FakeCursor):
+            def execute(self, sql: str, params: Any = None) -> None:
+                self._pool.executed.append((sql.strip(), params))
+                if "<@>" in sql:
+                    raise RuntimeError("operator does not exist: text <@> unknown")
+                if "FROM union_ids u" in sql:
+                    self.description = [
+                        ("event_id",),
+                        ("session_id",),
+                        ("seq_no",),
+                        ("role",),
+                        ("tool_name",),
+                        ("created_at",),
+                        ("snippet",),
+                        ("rrf_score",),
+                        ("fts_rank",),
+                        ("trgm_rank",),
+                        ("bm25_rank",),
+                        ("semantic_rank",),
+                        ("semantic_distance",),
+                    ]
+                    # Zero keyword/trigram overlap -> matched exclusively via semantic channel!
+                    self._rows = [
+                        ("ev-sem-1", "sess-9", 4, "user", None, "2026-12-07T00:05:00Z", "I love oat milk cortados", 0.0164, None, None, None, 1, 0.1823)
+                    ]
+                    return
+                super().execute(sql, params)
+
+        class NoBM25Conn(FakeConn):
+            def cursor(self) -> FakeCursor:
+                return NoBM25Cursor(self._pool)
+
+        class NoBM25Pool(FakePool):
+            @contextmanager
+            def connection(self) -> Iterator[FakeConn]:
+                yield NoBM25Conn(self)
+
+        pool = NoBM25Pool()
+        dsn = "postgresql://sa@127.0.0.1:5432/postgres?connect_timeout=35"
+        prov = self._make_provider(pool, dsn=dsn)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            Path(tmpdir, "alloydb.json").write_text(json.dumps({"enable_embeddings": True}), encoding="utf-8")
+            prov.initialize("sess-9", hermes_home=tmpdir)
+
+            with self.assertLogs("hermes_memory_alloydb.provider", level="INFO") as logs:
+                out = json.loads(prov.handle_tool_call("alloydb_search_events", {"query": "beverage preference"}))
+
+            self.assertEqual(out["channels_requested"], ["fts", "trgm", "bm25", "semantic"])
+            self.assertEqual(out["channels_used"], ["fts", "trgm", "semantic"])
+            self.assertEqual(len(out["fallback_reasons"]), 1)
+            self.assertIn("fts+trgm+bm25+semantic", out["fallback_reasons"][0])
+            self.assertEqual(out["count"], 1)
+            self.assertEqual(out["hits"][0]["matched_channels"], ["semantic"])
+            self.assertEqual(out["hits"][0]["semantic_rank"], 1)
+            self.assertAlmostEqual(out["hits"][0]["semantic_distance"], 0.1823)
+            self.assertGreaterEqual(out["elapsed_ms"], 0.0)
+            self.assertTrue(
+                any("[alloydb-tool] alloydb_search_events" in line and "channels=fts,trgm,semantic" in line for line in logs.output)
+            )
+
+        # Also verify direct ledger search_events_detailed works with enable_embeddings=True
+        cfg = AlloyDBConfig(dsn=dsn, enable_bm25=True, enable_embeddings=True)
+        ledger = AlloyDBLedger(AlloyDBPool(cfg, pool_override=NoBM25Pool()))
+        detailed = ledger.search_events_detailed("coffee")
+        self.assertEqual(detailed["channels_used"], ["fts", "trgm", "semantic"])
+
+    def test_in_db_embedding_savepoint_and_nonfatal_rollback(self) -> None:
+        class EmbedCursor(FakeCursor):
+            def execute(self, sql: str, params: Any = None) -> None:
+                if getattr(self._pool, "fail_embed", False) and "google_ml.embedding" in sql:
+                    self._pool.executed.append((sql.strip(), params))
+                    raise RuntimeError("vertex quota exceeded")
+                super().execute(sql, params)
+
+        class EmbedConn(FakeConn):
+            def cursor(self) -> FakeCursor:
+                return EmbedCursor(self._pool)
+
+        class EmbedPool(FakePool):
+            def __init__(self, *, fail_embed: bool = False) -> None:
+                super().__init__()
+                self.fail_embed = fail_embed
+
+            @contextmanager
+            def connection(self) -> Iterator[FakeConn]:
+                yield EmbedConn(self)
+
+        # 1. Happy path: SAVEPOINT + google_ml.embedding UPDATE + RELEASE SAVEPOINT
+        ok_pool = EmbedPool(fail_embed=False)
+        prov_ok = self._make_provider(ok_pool)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            Path(tmpdir, "alloydb.json").write_text(json.dumps({"enable_embeddings": True}), encoding="utf-8")
+            prov_ok.initialize("sess-emb", hermes_home=tmpdir)
+            prov_ok.sync_turn("I drink oat milk cortados", "Noted!", session_id="sess-emb")
+
+        sqls_ok = [s for s, _ in ok_pool.executed]
+        self.assertEqual(len(ok_pool.events), 2)
+        self.assertTrue(any("SAVEPOINT hermes_embed_sp" in s for s in sqls_ok))
+        self.assertTrue(any("google_ml.embedding(%s, left(content, 8000))::vector(768)" in s for s in sqls_ok))
+        self.assertTrue(any("RELEASE SAVEPOINT hermes_embed_sp" in s for s in sqls_ok))
+
+        # 2. Failure path: ROLLBACK TO SAVEPOINT keeps raw verbatim events intact
+        fail_pool = EmbedPool(fail_embed=True)
+        prov_fail = self._make_provider(fail_pool)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            Path(tmpdir, "alloydb.json").write_text(json.dumps({"enable_embeddings": True}), encoding="utf-8")
+            prov_fail.initialize("sess-emb-fail", hermes_home=tmpdir)
+            prov_fail.sync_turn("Raw event survives", "Ack", session_id="sess-emb-fail")
+
+        sqls_fail = [s for s, _ in fail_pool.executed]
+        self.assertEqual(len(fail_pool.events), 2)
+        self.assertTrue(any("ROLLBACK TO SAVEPOINT hermes_embed_sp" in s for s in sqls_fail))
 
 
 if __name__ == "__main__":

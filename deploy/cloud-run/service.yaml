@@ -43,6 +43,8 @@ spec:
               value: "10"
             - name: HERMES_ALLOYDB_CONNECT_TIMEOUT
               value: "35"
+            - name: HERMES_ALLOYDB_ENABLE_EMBEDDINGS
+              value: "true"
             # Leave empty for zero-GCS default; set to a bucket name for >64 KB media offload.
             - name: HERMES_ALLOYDB_GCS_BUCKET
               value: "${GCS_MEDIA_BUCKET}"

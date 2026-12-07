@@ -136,7 +136,7 @@ gcloud builds submit . --project="${PROJECT_ID}" --region="${REGION}" \
   --config=deploy/cloud-run/cloudbuild.yaml \
   --substitutions="_IMAGE_TAG=${REGION}-docker.pkg.dev/${PROJECT_ID}/hermes-images/hermes-alloydb:latest"
 
-# 2. Review plan & apply pure-HCL Terraform blueprint (12 resources, zero local-exec)
+# 2. Review plan & apply pure-HCL Terraform blueprint (13 resources, zero local-exec)
 cd infra/terraform
 cp terraform.tfvars.example terraform.tfvars   # set project_id, owner_email, image_digest
 terraform init

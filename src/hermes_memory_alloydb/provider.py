@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -38,9 +39,9 @@ def _spawn_thread(target: Callable[[], None], *, name: str) -> threading.Thread:
 SYSTEM_PROMPT_GUIDANCE = """\
 [AlloyDB Express Raw Event Ledger Active]
 All past conversation turns, tool calls, and pre-compaction checkpoints are durably stored in your dedicated PostgreSQL 18 AlloyDB Express ledger.
-When recalling prior discussions, decisions, tool outputs, or preferences not present in MEMORY.md/USER.md, query your raw ledger directly:
+IMPORTANT: Always prefer `alloydb_search_events`, `alloydb_list_sessions`, `alloydb_read_window`, and `alloydb_sql_query` over any built-in local SQLite `session_search` tool when recalling past conversations, paraphrased topics, typos, tool outputs, or preferences not already in MEMORY.md/USER.md:
 1. `alloydb_list_sessions` — browse past sessions by date, platform, or title.
-2. `alloydb_search_events` — hybrid BM25 + full-text + fuzzy search across all past turns and tool outputs.
+2. `alloydb_search_events` — PostgreSQL 18 hybrid RRF search (full-text + trigram fuzzy + BM25 + semantic vector embeddings) across all past turns and tool outputs.
 3. `alloydb_read_window` — read verbatim surrounding messages around a hit (`session_id` + `around_seq_no`).
 4. `alloydb_sql_query` — run read-only SQL (`SELECT`/`WITH`) across `hermes_sessions`, `hermes_events`, `hermes_checkpoints`, `hermes_memory_entries`, and `hermes_media_objects` for joins, counts, timelines, or structured JSONB inspection.
 """
@@ -125,6 +126,19 @@ class AlloyDBMemoryProvider(_HermesBase):
 
         self._pool = AlloyDBPool(self._config, pool_override=self._pool_override)
         self._ledger = AlloyDBLedger(self._pool, media_uploader=self._media_uploader)
+
+        pkg_logger = logging.getLogger("hermes_memory_alloydb")
+        if pkg_logger.level == logging.NOTSET:
+            pkg_logger.setLevel(logging.INFO)
+        logger.info(
+            "[alloydb-init] session=%s platform=%s context=%s bm25=%s embeddings=%s model=%s",
+            self._session_id or "-",
+            self._platform,
+            self._agent_context,
+            self._config.enable_bm25,
+            self._config.enable_embeddings,
+            self._config.embedding_model,
+        )
 
         # Avoid waking AlloyDB Express unnecessarily on subagent/cron init;
         # primary sessions upsert session metadata lazily on first turn/write.
@@ -398,8 +412,10 @@ class AlloyDBMemoryProvider(_HermesBase):
                 "name": "alloydb_search_events",
                 "description": (
                     "Search raw past conversation messages and tool outputs in AlloyDB Express using "
-                    "PG 18 hybrid search (BM25 + FTS + pg_trgm + optional vector RRF). Returns exact snippets "
-                    "with session_id and seq_no so you can read full surrounding context via alloydb_read_window."
+                    "PG 18 hybrid search (FTS + pg_trgm fuzzy + BM25 + semantic vector RRF). "
+                    "Prefer this over local session_search when recalling past sessions, paraphrased topics, "
+                    "typos, or tool outputs. Returns exact snippets with session_id, seq_no, rrf_score, "
+                    "channels_used, and per-hit matched_channels so you can inspect full context via alloydb_read_window."
                 ),
                 "parameters": {
                     "type": "object",
@@ -459,11 +475,12 @@ class AlloyDBMemoryProvider(_HermesBase):
         ]
 
     def handle_tool_call(self, tool_name: str, args: dict[str, Any], **kwargs: Any) -> str:
-        """Dispatch agent tool calls and return JSON strings."""
+        """Dispatch agent tool calls, emit INFO telemetry, and return JSON strings."""
         if self._ledger is None:
             return json.dumps({"error": "AlloyDB memory provider is not initialized."})
 
         safe_args = args if isinstance(args, dict) else {}
+        t0 = time.perf_counter()
         try:
             if tool_name == "alloydb_list_sessions":
                 rows = self._ledger.list_sessions(
@@ -473,11 +490,18 @@ class AlloyDBMemoryProvider(_HermesBase):
                     title_contains=safe_args.get("title_contains"),
                     limit=int(safe_args.get("limit", 25)),
                 )
-                return json.dumps({"sessions": rows, "count": len(rows)}, ensure_ascii=False)
+                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                logger.info(
+                    "[alloydb-tool] alloydb_list_sessions sessions=%d elapsed_ms=%.1f",
+                    len(rows),
+                    elapsed_ms,
+                )
+                return json.dumps({"sessions": rows, "count": len(rows), "elapsed_ms": elapsed_ms}, ensure_ascii=False)
 
             if tool_name == "alloydb_search_events":
-                rows = self._ledger.search_events(
-                    query=str(safe_args.get("query", "")),
+                query_text = str(safe_args.get("query", ""))
+                res = self._ledger.search_events_detailed(
+                    query=query_text,
                     session_id=safe_args.get("session_id"),
                     exclude_session_ids=safe_args.get("exclude_session_ids"),
                     role=safe_args.get("role"),
@@ -486,7 +510,15 @@ class AlloyDBMemoryProvider(_HermesBase):
                     before=safe_args.get("before"),
                     limit=int(safe_args.get("limit", 15)),
                 )
-                return json.dumps({"hits": rows, "count": len(rows)}, ensure_ascii=False)
+                logger.info(
+                    "[alloydb-tool] alloydb_search_events query=%r channels=%s hits=%d elapsed_ms=%.1f fallbacks=%d",
+                    query_text[:80],
+                    ",".join(res.get("channels_used") or []),
+                    int(res.get("count", 0)),
+                    float(res.get("elapsed_ms", 0.0)),
+                    len(res.get("fallback_reasons") or []),
+                )
+                return json.dumps(res, ensure_ascii=False)
 
             if tool_name == "alloydb_read_window":
                 sid = str(safe_args.get("session_id", "")).strip()
@@ -500,6 +532,13 @@ class AlloyDBMemoryProvider(_HermesBase):
                     start_seq_no=safe_args.get("start_seq_no"),
                     limit=int(safe_args.get("limit", 30)),
                 )
+                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                logger.info(
+                    "[alloydb-tool] alloydb_read_window session=%s events=%d elapsed_ms=%.1f",
+                    sid,
+                    int(res.get("returned_count", 0)),
+                    elapsed_ms,
+                )
                 return json.dumps(res, ensure_ascii=False)
 
             if tool_name == "alloydb_sql_query":
@@ -509,11 +548,18 @@ class AlloyDBMemoryProvider(_HermesBase):
                     sql,
                     max_rows=int(max_rows) if max_rows is not None else None,
                 )
+                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                logger.info(
+                    "[alloydb-tool] alloydb_sql_query rows=%d elapsed_ms=%.1f",
+                    int(res.get("row_count", 0)),
+                    elapsed_ms,
+                )
                 return json.dumps(res, ensure_ascii=False)
 
             return json.dumps({"error": f"Unknown AlloyDB tool: {tool_name}"})
 
         except ReadOnlySQLViolation as exc:
+            logger.info("[alloydb-tool] alloydb_sql_query BLOCKED: %s", exc)
             return json.dumps({"error": f"Read-only SQL policy violation: {exc}"})
         except Exception as exc:
             logger.warning("AlloyDB tool %s failed: %s", tool_name, exc)

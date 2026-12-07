@@ -56,6 +56,8 @@ class TestSQLAndDeployInvariants(unittest.TestCase):
         self.assertNotRegex(acc, r"(?i)allow_blocked_operations\s*['\"]?\s*[,=]\s*['\"]?on")
 
     def test_bm25_search_sql_uses_negative_score_asc_convention(self) -> None:
+        from hermes_memory_alloydb.provider import SYSTEM_PROMPT_GUIDANCE
+
         cfg = AlloyDBConfig(dsn="postgresql://user@127.0.0.1:5432/postgres")
         ledger = AlloyDBLedger(AlloyDBPool(cfg))
         sql = ledger.build_search_sql(use_bm25=True, use_semantic=True, filter_clauses=[])
@@ -64,7 +66,13 @@ class TestSQLAndDeployInvariants(unittest.TestCase):
         self.assertIn("ORDER BY (content <@> %(query)s) ASC", sql)
         self.assertNotRegex(sql, r"<@>[^\n]*DESC")
         self.assertIn("google_ml.embedding(", sql)
+        self.assertIn("fts_rank", sql)
+        self.assertIn("trgm_rank", sql)
+        self.assertIn("bm25_rank", sql)
+        self.assertIn("semantic_rank", sql)
+        self.assertIn("semantic_distance", sql)
         self.assertNotIn("tenant_profile", sql)
+        self.assertIn("session_search", SYSTEM_PROMPT_GUIDANCE)
 
     def test_cloud_run_manifest_meets_iap_sso_and_scale_to_zero_invariants(self) -> None:
         manifest = (REPO_ROOT / "deploy" / "cloud-run" / "service.yaml").read_text(encoding="utf-8")
@@ -76,6 +84,7 @@ class TestSQLAndDeployInvariants(unittest.TestCase):
         self.assertIn("vpc-access-egress: private-ranges-only", manifest)
         self.assertIn('value: "0"', manifest)  # VIBE_DB_POOL_MIN
         self.assertIn("connect_timeout=35", manifest)
+        self.assertIn("HERMES_ALLOYDB_ENABLE_EMBEDDINGS", manifest)
         self.assertIn("--psc", manifest)
         self.assertIn("--auto-iam-authn", manifest)
         self.assertIn("--address=127.0.0.1", manifest)
@@ -144,19 +153,21 @@ class TestSQLAndDeployInvariants(unittest.TestCase):
         self.assertNotIn("gcsfuse", main_tf_no_comments.lower())
         self.assertNotIn("google_cloud_run_v2_job", main_tf_no_comments)
 
-        # AlloyDB Express PSC primary + IAM user + ML flags
+        # AlloyDB Express PSC primary + IAM user + ML flags + AlloyDB SA Vertex AI role
         self.assertIn('data "google_alloydb_cluster" "express"', main_tf)
         self.assertIn('resource "google_alloydb_instance" "primary"', main_tf)
         self.assertIn('"alloydb.iam_authentication"', main_tf)
         self.assertIn('user_type      = "ALLOYDB_IAM_USER"', main_tf)
+        self.assertIn('resource "google_project_iam_member" "alloydb_vertex"', main_tf)
 
-        # Cloud Run Gen2 + IAP SSO + scale-to-zero + no CPU throttling + auto-schema on boot
+        # Cloud Run Gen2 + IAP SSO + scale-to-zero + no CPU throttling + auto-schema + embeddings
         self.assertIn("iap_enabled         = true", main_tf)
         self.assertIn("min_instance_count = 0", main_tf)
         self.assertIn("max_instance_count = 10", main_tf)
         self.assertIn("cpu_idle          = false", main_tf)
         self.assertIn("startup_cpu_boost = true", main_tf)
         self.assertIn('name  = "HERMES_ALLOYDB_APPLY_SCHEMA"', main_tf)
+        self.assertIn('name  = "HERMES_ALLOYDB_ENABLE_EMBEDDINGS"', main_tf)
         self.assertIn('path = "/_iap_proxy/alive"', main_tf)
         self.assertIn("google_iap_web_cloud_run_service_iam_member", main_tf)
 
