@@ -370,7 +370,7 @@ class AlloyDBMemoryProvider(_HermesBase):
             },
             {
                 "key": "enable_embeddings",
-                "description": "Enable pgvector / ScaNN semantic search via AlloyDB public.embedding() (gemini-embedding-001, 3072-d)",
+                "description": "Enable pgvector / ScaNN semantic search via AlloyDB public.embedding() (default: text-embedding-005, 768-d)",
                 "default": False,
             },
         ]

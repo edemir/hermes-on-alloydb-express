@@ -99,6 +99,8 @@ def _rows_to_dicts(cur: Any) -> list[dict[str, Any]]:
 class AlloyDBLedger:
     """Encapsulates all SQL reads/writes against a single-owner AlloyDB Express ledger."""
 
+    _BM25_CACHE_TTL_SEC = 600.0
+
     def __init__(
         self,
         pool: AlloyDBPool,
@@ -108,12 +110,56 @@ class AlloyDBLedger:
         self._pool = pool
         self._config: AlloyDBConfig = pool.config
         self._media_uploader = media_uploader
+        self._bm25_unavailable_until: float = 0.0
 
     # ------------------------------------------------------------------
     # Schema Migration
     # ------------------------------------------------------------------
+    def is_schema_current(self) -> bool:
+        """Fast 1-query check: True when all 6 tables and target vector(dim) already exist."""
+        target_vec_type = f"vector({self._config.embedding_dim})"
+        try:
+            with self._pool.transaction(read_only=True, statement_timeout_ms=5000) as cur:
+                cur.execute(
+                    """
+                    SELECT
+                        (SELECT COUNT(*)
+                           FROM pg_class c
+                           JOIN pg_namespace n ON n.oid = c.relnamespace
+                          WHERE n.nspname = 'public'
+                            AND c.relkind = 'r'
+                            AND c.relname = ANY(ARRAY[
+                                'hermes_sessions', 'hermes_events', 'hermes_checkpoints',
+                                'hermes_memory_entries', 'hermes_agent_files', 'hermes_media_objects'
+                            ])) AS table_count,
+                        EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector') AS has_vector,
+                        (SELECT format_type(a.atttypid, a.atttypmod)
+                           FROM pg_attribute a
+                           JOIN pg_class c ON c.oid = a.attrelid
+                           JOIN pg_namespace n ON n.oid = c.relnamespace
+                          WHERE n.nspname = 'public'
+                            AND c.relname = 'hermes_events'
+                            AND a.attname = 'embedding'
+                            AND NOT a.attisdropped) AS emb_type
+                    """
+                )
+                row = cur.fetchone()
+                if not row or len(row) < 3:
+                    return False
+                table_count, has_vector, emb_type = int(row[0] or 0), bool(row[1]), row[2]
+                if table_count < 6:
+                    return False
+                if has_vector and emb_type != target_vec_type:
+                    return False
+                return True
+        except Exception:
+            return False
+
     def apply_sql_file(self, sql_path: Path) -> None:
         sql_text = sql_path.read_text(encoding="utf-8")
+        # Align hermes_events.embedding dimension to configured embedding_dim (e.g. 768 vs 3072).
+        if sql_path.name == "001_schema.sql" and self._config.embedding_dim != 768:
+            sql_text = sql_text.replace("vector(768)", f"vector({self._config.embedding_dim})")
         with self._pool.transaction() as cur:
             cur.execute(sql_text)
 
@@ -223,7 +269,7 @@ class AlloyDBLedger:
             return 0
 
         inserted = 0
-        embedded = 0
+        embed_event_ids: list[str] = []
         with self._pool.transaction() as cur:
             # Ensure session row exists even if sync_turn fires before explicit session upsert.
             label = sanitize_ltree_label(session_id)
@@ -329,8 +375,7 @@ class AlloyDBLedger:
                     inserted += 1
                     self._record_media_objects(cur, session_id=session_id, event_id=event_id, records=media_records)
                     if self._config.enable_embeddings and text.strip():
-                        if self._try_embed_event(cur, event_id=event_id):
-                            embedded += 1
+                        embed_event_ids.append(event_id)
 
             if inserted > 0:
                 cur.execute(
@@ -346,45 +391,52 @@ class AlloyDBLedger:
                     (session_id, session_id),
                 )
 
+        embedded = 0
+        if embed_event_ids:
+            embedded = self._embed_events_batch(embed_event_ids)
+
         if inserted > 0:
             logger.info(
-                "[alloydb-sync] session=%s events=%d embedded=%d model=%s",
+                "[alloydb-sync] session=%s events=%d embedded=%d model=%s dim=%d",
                 session_id,
                 inserted,
                 embedded,
                 self._config.embedding_model if self._config.enable_embeddings else "disabled",
+                self._config.embedding_dim,
             )
         return inserted
 
-    def _try_embed_event(self, cur: Any, *, event_id: str) -> bool:
-        """Compute and store embedding via AlloyDB `public.embedding()` inside a SAVEPOINT.
+    def _embed_events_batch(self, event_ids: list[str]) -> int:
+        """Batch-populate embeddings in a separate transaction after raw events commit.
 
-        Uses `public.embedding(model_id, content)::vector` (no manual endpoint registration
-        required; matches `gemini-embedding-001`'s native 3072-d vector column).
-        Non-fatal: rolls back only the savepoint on error so raw event persistence never fails.
+        Keeps raw event inserts fast (~5ms) without holding write locks during Vertex AI RPCs,
+        and collapses N serial SAVEPOINT calls into a single PK-indexed UPDATE.
+        Non-fatal: raw events are already durably committed if embedding fails.
         """
+        if not event_ids:
+            return 0
         try:
-            cur.execute("SAVEPOINT hermes_embed_sp")
-            cur.execute(
-                """
-                UPDATE hermes_events
-                   SET embedding = public.embedding(%s, left(content, 8000))::vector
-                 WHERE event_id = %s
-                   AND embedding IS NULL
-                   AND length(trim(content)) > 0
-                """,
-                (self._config.embedding_model, event_id),
-            )
-            cur.execute("RELEASE SAVEPOINT hermes_embed_sp")
-            return True
+            with self._pool.transaction(statement_timeout_ms=30_000) as cur:
+                cur.execute(
+                    """
+                    UPDATE hermes_events
+                       SET embedding = public.embedding(%s, left(content, 8000))::vector
+                     WHERE event_id = ANY(%s::uuid[])
+                       AND embedding IS NULL
+                       AND length(trim(content)) > 0
+                    RETURNING event_id
+                    """,
+                    (self._config.embedding_model, event_ids),
+                )
+                return len(cur.fetchall() or [])
         except Exception as exc:
-            try:
-                cur.execute("ROLLBACK TO SAVEPOINT hermes_embed_sp")
-                cur.execute("RELEASE SAVEPOINT hermes_embed_sp")
-            except Exception:
-                pass
-            logger.warning("[alloydb-embed] In-DB embedding skipped for event %s: %s", event_id, exc)
-            return False
+            logger.warning(
+                "[alloydb-embed] Batch embedding skipped for %d event(s) (model=%s): %s",
+                len(event_ids),
+                self._config.embedding_model,
+                exc,
+            )
+            return 0
 
     def backfill_missing_embeddings(self, *, limit: int = 200) -> int:
         """Backfill NULL embeddings on existing `hermes_events` rows via AlloyDB `public.embedding()`."""
@@ -831,14 +883,14 @@ class AlloyDBLedger:
         rrf_terms.append("COALESCE(1.0 / (60 + fts.rnk), 0.0)")
         joins.append("LEFT JOIN fts USING (event_id)")
 
-        # Channel 2: pg_trgm fuzzy entity / identifier / typo-tolerant match
+        # Channel 2: pg_trgm word_similarity (`<%`, GIN-indexed) for sharp fuzzy/typo matches inside long turns
         ctes.append(
             f"""
             trgm AS (
                 SELECT event_id,
-                       ROW_NUMBER() OVER (ORDER BY similarity(content, %(query)s) DESC, created_at DESC) AS rnk
+                       ROW_NUMBER() OVER (ORDER BY word_similarity(%(query)s, content) DESC, created_at DESC) AS rnk
                   FROM hermes_events
-                 WHERE content %% %(query)s
+                 WHERE %(query)s <%% content
                    {where_extra}
                  LIMIT 25
             )
@@ -990,15 +1042,21 @@ class AlloyDBLedger:
             filter_clauses.append("created_at <= %(before_dt)s")
             params["before_dt"] = before_dt
 
-        # Try full AlloyDB PG 18 hybrid channels first; degrade one capability at a time
-        # so exact `<=>` semantic vector search stays active on <2,000-row tables even
-        # before the cardinality-gated BM25 index exists.
+        # Skip BM25 probe during the 10-minute TTL window after observing it unavailable
+        # (e.g., <2,000 rows where 002_optional_scann_and_bm25.sql is not yet applied)
+        # so repeat searches avoid a wasted failed SQL round-trip + rollback.
+        now_mono = time.monotonic()
+        try_bm25 = self._config.enable_bm25 and (now_mono >= self._bm25_unavailable_until)
+        fallback_reasons: list[str] = []
+        if self._config.enable_bm25 and not try_bm25:
+            fallback_reasons.append("bm25: skipped (cached unavailable on <2,000-row table)")
+
         raw_attempts: list[tuple[bool, bool]] = [
-            (self._config.enable_bm25, self._config.enable_embeddings),
+            (try_bm25, self._config.enable_embeddings),
         ]
         if self._config.enable_embeddings:
             raw_attempts.append((False, True))
-        if self._config.enable_bm25:
+        if try_bm25:
             raw_attempts.append((True, False))
         raw_attempts.append((False, False))
 
@@ -1007,7 +1065,7 @@ class AlloyDBLedger:
             if pair not in attempts:
                 attempts.append(pair)
 
-        fallback_reasons: list[str] = []
+        bm25_failed_this_call = False
         last_exc: Exception | None = None
         for use_bm25, use_sem in attempts:
             channels = self._channels_for(use_bm25, use_sem)
@@ -1023,6 +1081,9 @@ class AlloyDBLedger:
                 ) as cur:
                     cur.execute(sql, params)
                     rows = _rows_to_dicts(cur)
+
+                if bm25_failed_this_call and not use_bm25:
+                    self._bm25_unavailable_until = time.monotonic() + self._BM25_CACHE_TTL_SEC
 
                 for row in rows:
                     matched = [
@@ -1051,6 +1112,8 @@ class AlloyDBLedger:
                 last_exc = exc
                 if not use_bm25 and not use_sem:
                     raise
+                if use_bm25:
+                    bm25_failed_this_call = True
                 reason = f"{'+'.join(channels)}: {str(exc).splitlines()[0][:160]}"
                 fallback_reasons.append(reason)
                 logger.debug("Hybrid channel set %s unavailable (%s); trying next fallback.", channels, exc)

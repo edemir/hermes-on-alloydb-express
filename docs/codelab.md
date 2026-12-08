@@ -137,7 +137,7 @@ CREATE TABLE IF NOT EXISTS hermes_agent_files (
 CREATE TABLE IF NOT EXISTS hermes_media_objects (
 ```
 
-* **`hermes_sessions` & `hermes_events`**: Append-only canonical transcript using PostgreSQL 18 native `uuidv7()` keys, `ltree` session/subagent lineage, generated `TSVECTOR` (`tsv_content`), `pg_trgm` trigram indexes, and an optional `vector(3072)` column. **Zero LLM calls happen on write.**
+* **`hermes_sessions` & `hermes_events`**: Append-only canonical transcript using PostgreSQL 18 native `uuidv7()` keys, `ltree` session/subagent lineage, generated `TSVECTOR` (`tsv_content`), `pg_trgm` trigram indexes, and a `vector(768)` embedding column (`text-embedding-005`, 4× smaller and faster than 3072-d). **Zero LLM calls happen on write.**
 * **`hermes_checkpoints`**: Idempotent, digest-keyed snapshots for Hermes Memory Provider API v2 (`pre_compress_checkpoint_api_version = 2`). When `compression.checkpoint_required: true` is set, Hermes refuses to run lossy context compaction until AlloyDB Express commits the raw checkpoint.
 * **`hermes_memory_entries`**: Durable mirror of Hermes's bounded L0 `MEMORY.md` and `USER.md` hot caches.
 * **`hermes_agent_files`**: Zero-GCS text store capped at `<= 64 KB` per file (`CHECK (byte_size >= 0 AND byte_size <= 65536)`), persisting `SOUL.md`, `MEMORY.md`, `USER.md`, `config.yaml`, `cron/`, and `skills/*.md`.
@@ -311,14 +311,14 @@ terraform plan
 
 Before applying, audit the plan output against these security and scale-to-zero invariants:
 
-* **1 dedicated runtime Service Account (`sa-hermes-alloydb`)** granted only `roles/alloydb.client`, `roles/alloydb.databaseUser`, and `roles/aiplatform.user`, plus `roles/aiplatform.user` on the AlloyDB service agent so in-database `public.embedding('gemini-embedding-001', ...)` works out of the box.
+* **1 dedicated runtime Service Account (`sa-hermes-alloydb`)** granted only `roles/alloydb.client`, `roles/alloydb.databaseUser`, and `roles/aiplatform.user`, plus `roles/aiplatform.user` on the AlloyDB service agent so in-database `public.embedding('text-embedding-005', ...)` works out of the box.
 * **AlloyDB Express primary instance** (`ZONAL`, `cpu_count = 1`, PSC `allowed_consumer_projects` restricted to your project number, `alloydb.iam_authentication = on`, `google_ml_integration.enable_model_support = on`, `google_ml_integration.enable_ai_query_engine = on`).
 * **Deterministic Private Service Connect plumbing**: internal IP (`google_compute_address`), PSC forwarding rule (`google_compute_forwarding_rule`), and private Cloud DNS A record for `<region>.alloydb-psc.goog.`.
 * **Cloud Run Gen2 Service (`hermes-alloydb`)**:
   * `min_instance_count = 0`, `max_instance_count = 10`, `execution_environment = EXECUTION_ENVIRONMENT_GEN2`.
   * `cpu_idle = false` and `startup_cpu_boost = true` (keeps Hermes's WebSocket event loop responsive while a request or browser tab is open, while still scaling to zero when idle).
   * `iap_enabled = true` + `google_iap_web_cloud_run_service_iam_member.owner` granting `roles/iap.httpsResourceAccessor` **only** to `user:${OWNER_EMAIL}`.
-  * `HERMES_ALLOYDB_APPLY_SCHEMA = "true"` and `HERMES_ALLOYDB_ENABLE_EMBEDDINGS = "true"` so the first boot idempotently applies `001_schema.sql` and populates `vector(3072)` embeddings on turn writes.
+  * `HERMES_ALLOYDB_APPLY_SCHEMA = "true"` and `HERMES_ALLOYDB_ENABLE_EMBEDDINGS = "true"` so the first boot idempotently applies `001_schema.sql` and populates `vector(768)` (`text-embedding-005`) embeddings on turn writes.
   * Startup and liveness probes hitting `GET /_iap_proxy/alive` (checks loopback TCP `:9120` only — **zero SQL queries** so AlloyDB Express auto-pauses cleanly after 15 minutes).
   * Sidecar `alloydb-auth-proxy` running with `--psc --auto-iam-authn --address=127.0.0.1 --port=5432`.
 
@@ -365,7 +365,7 @@ Remember these details for our Q3 launch (do NOT add them to MEMORY.md yet — j
 - Morning fuel: oat milk cortado
 ```
 
-Hermes responds using **Gemini 4 Neon on Vertex AI**, appends the verbatim turns asynchronously into `hermes_sessions` and `hermes_events`, and computes in-database `vector(3072)` embeddings via `public.embedding('gemini-embedding-001', ...)` inside a non-fatal PostgreSQL `SAVEPOINT`.
+Hermes responds using **Gemini 4 Neon on Vertex AI**, commits the verbatim turns immediately into `hermes_sessions` and `hermes_events`, and batch-computes in-database `vector(768)` embeddings via `public.embedding('text-embedding-005', ...)` in a separate non-blocking transaction.
 
 ### 3. Trigger and observe AlloyDB Express Hybrid Search (UI + Cloud Logging)
 

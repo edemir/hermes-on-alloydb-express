@@ -76,13 +76,16 @@ class AlloyDBPool:
         with pool.connection() as conn:
             try:
                 with conn.cursor() as cur:
+                    preamble: list[str] = []
                     if read_only:
-                        cur.execute("SET LOCAL TRANSACTION READ ONLY")
+                        preamble.append("SET LOCAL TRANSACTION READ ONLY")
                     if statement_timeout_ms is not None:
                         # PostgreSQL SET LOCAL does not accept bind parameters for timeouts;
                         # validate strictly as a positive integer.
                         timeout_int = max(100, min(int(statement_timeout_ms), 120_000))
-                        cur.execute(f"SET LOCAL statement_timeout = {timeout_int}")
+                        preamble.append(f"SET LOCAL statement_timeout = {timeout_int}")
+                    if preamble:
+                        cur.execute("; ".join(preamble))
                     yield cur
                 conn.commit()
             except Exception:

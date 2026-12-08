@@ -52,7 +52,7 @@ def _handle_command(args: argparse.Namespace) -> None:
             return
         print(f"Pool           : min={cfg.pool_min}, max={cfg.pool_max}, connect_timeout={cfg.connect_timeout}s")
         print(f"GCS media mode : {cfg.gcs_bucket or 'disabled (zero-GCS default)'}")
-        print(f"BM25 / Vectors : bm25={cfg.enable_bm25}, embeddings={cfg.enable_embeddings}")
+        print(f"BM25 / Vectors : bm25={cfg.enable_bm25}, embeddings={cfg.enable_embeddings} ({cfg.embedding_model}, {cfg.embedding_dim}d)")
         return
 
     pool, ledger = _build_ledger(args)
@@ -60,7 +60,7 @@ def _handle_command(args: argparse.Namespace) -> None:
         if sub == "migrate":
             sql_dir = _find_sql_dir()
             ledger.apply_sql_file(sql_dir / "001_schema.sql")
-            print("Applied 001_schema.sql successfully.")
+            print(f"Applied 001_schema.sql successfully (vector({pool.config.embedding_dim})).")
             if getattr(args, "with_accelerators", False):
                 ledger.apply_sql_file(sql_dir / "002_optional_scann_and_bm25.sql")
                 print("Applied 002_optional_scann_and_bm25.sql (cardinality-gated).")
@@ -68,7 +68,7 @@ def _handle_command(args: argparse.Namespace) -> None:
             from .bootstrap_home import hydrate_sqlite_cache_from_db
 
             count = ledger.hydrate_agent_files_from_db(home)
-            s_cnt, m_cnt = hydrate_sqlite_cache_from_db(ledger, home)
+            s_cnt, m_cnt = hydrate_sqlite_cache_from_db(ledger, home, max_sessions=50)
             print(f"Hydrated {count} file(s), {s_cnt} session(s), and {m_cnt} message(s) into {home} from AlloyDB Express.")
         elif sub == "sync-files":
             count = ledger.sync_agent_files_to_db(home)
@@ -78,7 +78,7 @@ def _handle_command(args: argparse.Namespace) -> None:
             print(json.dumps(result, indent=2, ensure_ascii=False))
         elif sub == "backfill-embeddings":
             count = ledger.backfill_missing_embeddings(limit=args.limit)
-            print(f"Backfilled vector(3072) embeddings for {count} event(s) in AlloyDB Express.")
+            print(f"Backfilled vector({pool.config.embedding_dim}) embeddings ({pool.config.embedding_model}) for {count} event(s).")
         else:
             print("Usage: hermes alloydb <status|migrate|hydrate|sync-files|sql|backfill-embeddings>")
     finally:
@@ -106,7 +106,7 @@ def register_cli(subparser: argparse.ArgumentParser) -> None:
     sql_p.add_argument("query", help="Read-only SELECT or WITH query")
     sql_p.add_argument("--max-rows", type=int, default=100)
 
-    bf_p = subs.add_parser("backfill-embeddings", help="Compute vector(3072) embeddings for older events via public.embedding()")
+    bf_p = subs.add_parser("backfill-embeddings", help="Compute embeddings for older events via AlloyDB public.embedding()")
     bf_p.add_argument("--limit", type=int, default=200, help="Max events to backfill per invocation")
 
     subparser.set_defaults(func=_handle_command)

@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from hermes_memory_alloydb.iap_proxy import (
     IAPAuthError,
+    IAPJWTVerifier,
     IAPReverseProxy,
     ProxyConfig,
     inject_ws_token,
@@ -60,6 +61,22 @@ class TestIAPProxyHelpers(unittest.TestCase):
         self.assertEqual(hdrs["Authorization"], "Bearer boot-secret")
         self.assertEqual(hdrs["X-Hermes-Session-Token"], "boot-secret")
         self.assertEqual(hdrs["Connection"], "close")
+
+    def test_jwt_verifier_cache_honors_expiration(self) -> None:
+        import hashlib
+        import time
+
+        v = IAPJWTVerifier(allowed_emails=frozenset({"owner@example.com"}))
+        token = "fake.signed.jwt"
+        key = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        v._verified_cache[key] = ({"email": "owner@example.com"}, time.time() + 120.0)
+        self.assertEqual(v.get_cached(token), {"email": "owner@example.com"})
+        self.assertEqual(v.verify(token), {"email": "owner@example.com"})
+
+        # Expired entry (within 5s skew window) must be evicted and return None
+        v._verified_cache[key] = ({"email": "owner@example.com"}, time.time() + 1.0)
+        self.assertIsNone(v.get_cached(token))
+        self.assertNotIn(key, v._verified_cache)
 
 
 class TestIAPProxyIntegration(unittest.IsolatedAsyncioTestCase):

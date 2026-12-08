@@ -21,12 +21,15 @@ Loopback Webapp SPA SSO Handoff:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import secrets
 import signal
 import sys
+import threading
+import time
 from dataclasses import dataclass
 from http.cookies import SimpleCookie
 from typing import Any, Callable
@@ -79,7 +82,9 @@ def parse_owner_emails(raw: str | None) -> frozenset[str]:
 
 
 class IAPJWTVerifier:
-    """Cryptographically verifies Google Cloud IAP ES256 JWT assertions."""
+    """Cryptographically verifies Google Cloud IAP ES256 JWT assertions with exp-aware caching."""
+
+    _MAX_VERIFIED_CACHE = 64
 
     def __init__(
         self,
@@ -97,6 +102,8 @@ class IAPJWTVerifier:
         self._audience = (audience or "").strip() or None
         self._jwks_url = jwks_url
         self._jwks_client = jwks_client
+        self._cache_lock = threading.Lock()
+        self._verified_cache: dict[str, tuple[dict[str, Any], float]] = {}
 
     def _get_jwks_client(self) -> Any:
         if self._jwks_client is None:
@@ -109,11 +116,39 @@ class IAPJWTVerifier:
             )
         return self._jwks_client
 
+    def warm_jwks(self) -> None:
+        """Best-effort background fetch of Google's IAP JWK set to eliminate first-request stall."""
+        try:
+            self._get_jwks_client().get_signing_keys()
+        except Exception as exc:
+            logger.debug("Background IAP JWKS pre-warm skipped: %s", exc)
+
+    def get_cached(self, assertion: str | None) -> dict[str, Any] | None:
+        """Fast lock-protected cache lookup for an already-verified, unexpired IAP JWT."""
+        token = (assertion or "").strip()
+        if not token:
+            return None
+        key = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        now = time.time()
+        with self._cache_lock:
+            entry = self._verified_cache.get(key)
+            if entry is None:
+                return None
+            claims, exp_ts = entry
+            if now < exp_ts - 5.0:
+                return claims
+            self._verified_cache.pop(key, None)
+            return None
+
     def verify(self, assertion: str | None) -> dict[str, Any]:
         """Verify IAP JWT signature, issuer, expiration, optional audience, and owner email."""
         token = (assertion or "").strip()
         if not token:
             raise IAPAuthError("Missing X-Goog-IAP-JWT-Assertion header.")
+
+        cached = self.get_cached(token)
+        if cached is not None:
+            return cached
 
         try:
             import jwt  # type: ignore[import-not-found]
@@ -141,6 +176,17 @@ class IAPJWTVerifier:
         email = str(claims.get("email") or "").strip().lower()
         if not email or email not in self._allowed_emails:
             raise IAPAuthError(f"Unauthorized IAP principal: {email or '<empty>'}")
+
+        try:
+            exp_ts = float(claims.get("exp") or 0.0)
+        except (TypeError, ValueError):
+            exp_ts = 0.0
+        if exp_ts > time.time() + 5.0:
+            key = hashlib.sha256(token.encode("utf-8")).hexdigest()
+            with self._cache_lock:
+                if len(self._verified_cache) >= self._MAX_VERIFIED_CACHE:
+                    self._verified_cache.clear()
+                self._verified_cache[key] = (claims, exp_ts)
         return claims
 
 
@@ -417,15 +463,17 @@ class IAPReverseProxy:
     ) -> None:
         self._config = config
         self._boot_nonce = boot_nonce or secrets.token_urlsafe(16)
+        self._jwt_verifier: IAPJWTVerifier | None = None
         if verifier is not None:
             self._verify_fn = verifier
         else:
-            jwt_verifier = IAPJWTVerifier(
+            self._jwt_verifier = IAPJWTVerifier(
                 allowed_emails=config.allowed_emails,
                 audience=config.audience,
             )
-            self._verify_fn = jwt_verifier.verify
+            self._verify_fn = self._jwt_verifier.verify
         self._server: asyncio.AbstractServer | None = None
+        self._warm_task: asyncio.Task[Any] | None = None
 
     @property
     def boot_nonce(self) -> str:
@@ -438,9 +486,13 @@ class IAPReverseProxy:
             port=self._config.listen_port,
             limit=MAX_HEADER_BYTES * 2,
         )
+        if self._jwt_verifier is not None:
+            self._warm_task = asyncio.create_task(asyncio.to_thread(self._jwt_verifier.warm_jwks))
         return self._server
 
     async def close(self) -> None:
+        if self._warm_task is not None and not self._warm_task.done():
+            self._warm_task.cancel()
         if self._server is not None:
             self._server.close()
             await self._server.wait_closed()
@@ -481,13 +533,14 @@ class IAPReverseProxy:
                 await client_writer.drain()
                 return
 
-            # Fail-closed IAP cryptographic JWT verification on every request.
+            # Fail-closed IAP cryptographic JWT verification (fast-path cache hit avoids thread hop).
             assertion = next(
                 (v for k, v in headers if k.lower() == "x-goog-iap-jwt-assertion"),
                 None,
             )
             try:
-                await asyncio.to_thread(self._verify_fn, assertion)
+                if self._jwt_verifier is None or self._jwt_verifier.get_cached(assertion) is None:
+                    await asyncio.to_thread(self._verify_fn, assertion)
             except IAPAuthError as exc:
                 logger.warning("IAP auth rejected %s %s: %s", method, path_only, exc)
                 client_writer.write(_http_error_bytes(403, "Forbidden", f"IAP authentication required: {exc}"))

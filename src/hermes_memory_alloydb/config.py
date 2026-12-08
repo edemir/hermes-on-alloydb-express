@@ -62,6 +62,16 @@ def _parse_int(value: Any, default: int, *, minimum: int | None = None, maximum:
     return parsed
 
 
+def default_embedding_dim_for_model(model: str) -> int:
+    """Return the native vector dimensionality for built-in AlloyDB embedding models."""
+    lowered = (model or "").strip().lower()
+    if "gemini-embedding" in lowered:
+        return 3072
+    if "multimodalembedding" in lowered:
+        return 1408
+    return 768
+
+
 @dataclass(frozen=True)
 class AlloyDBConfig:
     """Resolved, profile-scoped configuration for AlloyDB Express persistence.
@@ -79,7 +89,8 @@ class AlloyDBConfig:
     pool_max_idle_sec: float = DEFAULT_POOL_MAX_IDLE_SEC
     connect_timeout: int = DEFAULT_CONNECT_TIMEOUT
     enable_embeddings: bool = False
-    embedding_model: str = "gemini-embedding-001"
+    embedding_model: str = "text-embedding-005"
+    embedding_dim: int = 768
     enable_bm25: bool = True
     enable_rum: bool = True
     sql_query_timeout_ms: int = DEFAULT_SQL_TIMEOUT_MS
@@ -132,6 +143,19 @@ class AlloyDBConfig:
             or "hermes-media"
         ).strip().strip("/")
 
+        embedding_model = (
+            environ.get("HERMES_ALLOYDB_EMBEDDING_MODEL")
+            or file_cfg.get("embedding_model")
+            or "text-embedding-005"
+        ).strip()
+        default_dim = default_embedding_dim_for_model(embedding_model)
+        embedding_dim = _parse_int(
+            environ.get("HERMES_ALLOYDB_EMBEDDING_DIM") or file_cfg.get("embedding_dim"),
+            default_dim,
+            minimum=64,
+            maximum=4096,
+        )
+
         return cls(
             dsn=dsn,
             # Hard-enforce min_size=0 for scale-to-zero safety.
@@ -157,11 +181,8 @@ class AlloyDBConfig:
                 environ.get("HERMES_ALLOYDB_ENABLE_EMBEDDINGS", file_cfg.get("enable_embeddings")),
                 False,
             ),
-            embedding_model=(
-                environ.get("HERMES_ALLOYDB_EMBEDDING_MODEL")
-                or file_cfg.get("embedding_model")
-                or "gemini-embedding-001"
-            ).strip(),
+            embedding_model=embedding_model,
+            embedding_dim=embedding_dim,
             enable_bm25=_parse_bool(
                 environ.get("HERMES_ALLOYDB_ENABLE_BM25", file_cfg.get("enable_bm25")),
                 True,

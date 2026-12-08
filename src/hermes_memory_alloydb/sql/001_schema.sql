@@ -97,8 +97,9 @@ CREATE TABLE IF NOT EXISTS hermes_events (
     UNIQUE (session_id, seq_no)
 );
 
--- Add nullable `embedding vector(3072)` column (native dimension of `gemini-embedding-001`)
--- if `vector` extension is present, and idempotently upgrade legacy `vector(768)` columns.
+-- Add nullable `embedding vector(768)` column (native dimension of `text-embedding-005`,
+-- 4x smaller & faster than 3072-d) if `vector` extension is present, and idempotently
+-- align any mismatched legacy dimension (e.g. vector(3072) -> vector(768)).
 DO $$
 DECLARE
     col_type TEXT;
@@ -114,12 +115,12 @@ BEGIN
            AND NOT a.attisdropped;
 
         IF col_type IS NULL THEN
-            ALTER TABLE hermes_events ADD COLUMN embedding vector(3072);
-        ELSIF col_type <> 'vector(3072)' THEN
+            ALTER TABLE hermes_events ADD COLUMN embedding vector(768);
+        ELSIF col_type <> 'vector(768)' THEN
             DROP INDEX IF EXISTS idx_hermes_events_scann;
             ALTER TABLE hermes_events
-                ALTER COLUMN embedding TYPE vector(3072) USING NULL;
-            RAISE NOTICE 'Upgraded hermes_events.embedding from % to vector(3072) for gemini-embedding-001.', col_type;
+                ALTER COLUMN embedding TYPE vector(768) USING NULL;
+            RAISE NOTICE 'Aligned hermes_events.embedding from % to vector(768).', col_type;
         END IF;
     END IF;
 END $$;

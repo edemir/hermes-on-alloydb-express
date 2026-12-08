@@ -283,14 +283,17 @@ def run_bootstrap(
             return 0
 
         if apply_schema:
-            sql_file = find_sql_dir() / "001_schema.sql"
-            ledger.apply_sql_file(sql_file)
-            logger.info("Verified AlloyDB Express schema (001_schema.sql).")
+            if ledger.is_schema_current():
+                logger.info("AlloyDB Express schema already current (vector(%d)); skipping DDL.", cfg.embedding_dim)
+            else:
+                sql_file = find_sql_dir() / "001_schema.sql"
+                ledger.apply_sql_file(sql_file)
+                logger.info("Applied AlloyDB Express schema (001_schema.sql, vector(%d)).", cfg.embedding_dim)
 
         if action == "hydrate":
             n = ledger.hydrate_agent_files_from_db(hermes_home)
             logger.info("Hydrated %d text file(s) from AlloyDB Express into %s.", n, hermes_home)
-            s_cnt, m_cnt = hydrate_sqlite_cache_from_db(ledger, hermes_home)
+            s_cnt, m_cnt = hydrate_sqlite_cache_from_db(ledger, hermes_home, max_sessions=50)
             logger.info(
                 "Hydrated %d session(s) and %d message(s) into local state.db UI cache.",
                 s_cnt,
