@@ -243,13 +243,37 @@ def run_admin_migrate(
         cur.execute(f"GRANT USAGE ON SCHEMA public TO {quoted_role}")
         for tbl in RUNTIME_TABLES:
             cur.execute(f"GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.{tbl} TO {quoted_role}")
+        # Grant EXECUTE on AlloyDB AI embedding functions when google_ml_integration is installed.
+        cur.execute(
+            f"""
+            DO $$
+            BEGIN
+                IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'google_ml_integration') THEN
+                    EXECUTE 'GRANT EXECUTE ON FUNCTION public.embedding(text, text) TO {quoted_role}';
+                    IF EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'google_ml') THEN
+                        EXECUTE 'GRANT USAGE ON SCHEMA google_ml TO {quoted_role}';
+                        EXECUTE 'GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA google_ml TO {quoted_role}';
+                    END IF;
+                END IF;
+            EXCEPTION WHEN OTHERS THEN
+                RAISE NOTICE 'Optional google_ml grant skipped: %', SQLERRM;
+            END $$;
+            """
+        )
 
     logger.info(
-        "Configured role %s (CONNECTION LIMIT %d + least-privilege DML grants on %d tables).",
+        "Configured role %s (CONNECTION LIMIT %d + least-privilege DML & embedding grants on %d tables).",
         runtime_role,
         clamped_limit,
         len(RUNTIME_TABLES),
     )
+
+    if os.environ.get("HERMES_ALLOYDB_BACKFILL_EMBEDDINGS", "").strip().lower() in {"1", "true", "yes"}:
+        try:
+            backfilled = ledger.backfill_missing_embeddings(limit=500)
+            logger.info("Backfilled %d historical event embedding(s) using %s.", backfilled, pool.config.embedding_model)
+        except Exception as exc:
+            logger.warning("Optional historical embedding backfill skipped: %s", exc)
 
 
 def run_bootstrap(

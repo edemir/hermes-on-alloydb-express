@@ -50,11 +50,11 @@ def run_live_smoke(
             big_b64 = base64.b64encode(b"\x89PNG" + (b"Z" * 70_000)).decode("ascii")
             prov.on_turn_start(1, "smoke turn", model="google/gemini-4-neon")
             prov.sync_turn(
-                f"I still do {needle} if I am out early",
+                f"I drink an oat milk cortado before sunrise and track {needle}",
                 "Noted.",
                 session_id=session_id,
                 messages=[
-                    {"role": "user", "content": f"I still do {needle} if I am out early"},
+                    {"role": "user", "content": f"I drink an oat milk cortado before sunrise and track {needle}"},
                     {"role": "assistant", "content": f"Screenshot: data:image/png;base64,{big_b64}"},
                 ],
             )
@@ -63,6 +63,27 @@ def run_live_smoke(
             search_res = json.loads(prov.handle_tool_call("alloydb_search_events", {"query": needle}))
             if search_res.get("count", 0) < 1:
                 raise AssertionError(f"Expected search hit for {needle}, got: {search_res}")
+
+            # 2b. On live DBs with embeddings enabled, verify zero-keyword-overlap semantic search + BM25 TTL cache
+            semantic_info: dict[str, Any] = {}
+            if pool_override is None and prov._config and prov._config.enable_embeddings:
+                sem_res = json.loads(
+                    prov.handle_tool_call(
+                        "alloydb_search_events",
+                        {"query": "preferred early morning coffee beverage", "session_id": session_id},
+                    )
+                )
+                if "semantic" not in (sem_res.get("channels_used") or []):
+                    raise AssertionError(f"Expected 'semantic' channel active, got: {sem_res}")
+                if sem_res.get("count", 0) < 1 or "semantic" not in (sem_res["hits"][0].get("matched_channels") or []):
+                    raise AssertionError(f"Expected zero-keyword semantic match, got: {sem_res}")
+                semantic_info = {
+                    "semantic_channels_used": sem_res.get("channels_used", []),
+                    "semantic_matched_channels": sem_res["hits"][0].get("matched_channels", []),
+                    "semantic_distance": sem_res["hits"][0].get("semantic_distance"),
+                    "cached_search_elapsed_ms": sem_res.get("elapsed_ms"),
+                    "cached_fallback_reasons": sem_res.get("fallback_reasons", []),
+                }
 
             win_res = json.loads(
                 prov.handle_tool_call("alloydb_read_window", {"session_id": session_id, "around_seq_no": 1})
@@ -106,7 +127,8 @@ def run_live_smoke(
             if Path(hydrated_dir, smoke_file_rel).read_text(encoding="utf-8") != f"Smoke memory {run_id}":
                 raise AssertionError("Hydrated smoke file content mismatch")
 
-            # 6. Clean up synthetic smoke rows on real DBs so the user's ledger stays pristine
+            # 6. Clean up synthetic smoke rows & collect live AlloyDB AI stats on real DBs
+            live_stats: dict[str, Any] = {}
             if pool_override is None and prov._pool is not None:
                 with prov._pool.transaction() as cur:
                     cur.execute("DELETE FROM hermes_media_objects WHERE session_id = %s", (session_id,))
@@ -114,10 +136,46 @@ def run_live_smoke(
                     cur.execute("DELETE FROM hermes_sessions WHERE session_id = %s", (session_id,))
                     cur.execute("DELETE FROM hermes_agent_files WHERE rel_path = %s", (smoke_file_rel,))
 
+                ext_res = json.loads(
+                    prov.handle_tool_call(
+                        "alloydb_sql_query",
+                        {
+                            "sql": (
+                                "SELECT extname, extversion FROM pg_extension "
+                                "WHERE extname IN ('vector', 'pg_trgm', 'pg_textsearch', 'rum', 'alloydb_scann', 'google_ml_integration') "
+                                "ORDER BY extname"
+                            )
+                        },
+                    )
+                )
+                cnt_res = json.loads(
+                    prov.handle_tool_call(
+                        "alloydb_sql_query",
+                        {
+                            "sql": (
+                                "SELECT COUNT(*) AS total_events, COUNT(embedding) AS embedded_events, "
+                                "(SELECT format_type(a.atttypid, a.atttypmod) FROM pg_attribute a "
+                                "JOIN pg_class c ON c.oid = a.attrelid "
+                                "WHERE c.relname = 'hermes_events' AND a.attname = 'embedding' AND NOT a.attisdropped) AS emb_type "
+                                "FROM hermes_events"
+                            )
+                        },
+                    )
+                )
+                live_stats = {
+                    "extensions": ext_res.get("rows", []),
+                    "ledger_stats": (cnt_res.get("rows") or [{}])[0],
+                }
+
             return {
                 "status": "PASSED",
                 "run_id": run_id,
-                "search_channels_used": search_res.get("channels_used", []),
+                "embedding_model": prov._config.embedding_model if prov._config else None,
+                "embedding_dim": prov._config.embedding_dim if prov._config else None,
+                "first_search_channels_used": search_res.get("channels_used", []),
+                "first_search_elapsed_ms": search_res.get("elapsed_ms"),
+                **semantic_info,
+                **live_stats,
                 "checkpoint_marker": cp1,
                 "synced_files": synced,
                 "hydrated_files": hydrated,
