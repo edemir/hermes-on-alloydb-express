@@ -338,6 +338,97 @@ class TestIAPProxyIntegration(unittest.IsolatedAsyncioTestCase):
             upstream_server.close()
             await upstream_server.wait_closed()
 
+    async def test_delete_session_proxy_syncs_alloydb_on_200_and_skips_404(self) -> None:
+        from hermes_memory_alloydb.iap_proxy import extract_delete_session_id
+
+        self.assertEqual(extract_delete_session_id("DELETE", "/api/sessions/local-abc"), "local-abc")
+        self.assertEqual(extract_delete_session_id("DELETE", "/api/sessions/local%2Dabc"), "local-abc")
+        self.assertIsNone(extract_delete_session_id("DELETE", "/api/sessions/empty"))
+        self.assertIsNone(extract_delete_session_id("DELETE", "/api/sessions/bulk-delete"))
+        self.assertIsNone(extract_delete_session_id("GET", "/api/sessions/local-abc"))
+
+        synced: list[list[str]] = []
+
+        async def fake_upstream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                head = await reader.readuntil(b"\r\n\r\n")
+                first_line = head.split(b"\r\n", 1)[0].decode("latin-1")
+                if "/api/sessions/local-ok" in first_line:
+                    body = b'{"ok":true,"deleted_ids":["local-ok","local-child"]}'
+                    writer.write(
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Content-Type: application/json\r\n"
+                        + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                        + body
+                    )
+                else:
+                    body = b'{"detail":"not_found"}'
+                    writer.write(
+                        b"HTTP/1.1 404 Not Found\r\n"
+                        b"Content-Type: application/json\r\n"
+                        + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                        + body
+                    )
+                await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        upstream_server = await asyncio.start_server(fake_upstream, "127.0.0.1", 0)
+        upstream_port = upstream_server.sockets[0].getsockname()[1]
+
+        def fake_verifier(assertion: str | None) -> dict[str, str]:
+            if assertion == "valid-owner-jwt":
+                return {"email": "owner@example.com"}
+            raise IAPAuthError("invalid")
+
+        proxy = IAPReverseProxy(
+            ProxyConfig(
+                listen_host="127.0.0.1",
+                listen_port=0,
+                upstream_host="127.0.0.1",
+                upstream_port=upstream_port,
+                session_token="ephemeral-boot-token-32chars-xyz",
+                allowed_emails=frozenset({"owner@example.com"}),
+            ),
+            verifier=fake_verifier,
+            on_session_deleted=lambda ids: synced.append(ids),
+        )
+        server = await proxy.start()
+        proxy_port = server.sockets[0].getsockname()[1]
+        try:
+            async def send_req(raw: bytes) -> bytes:
+                r, w = await asyncio.open_connection("127.0.0.1", proxy_port)
+                w.write(raw)
+                await w.drain()
+                data = await r.read()
+                w.close()
+                await w.wait_closed()
+                return data
+
+            resp_ok = await send_req(
+                b"DELETE /api/sessions/local-ok?profile=default HTTP/1.1\r\n"
+                b"Host: hermes.example.com\r\n"
+                b"X-Goog-IAP-JWT-Assertion: valid-owner-jwt\r\n\r\n"
+            )
+            self.assertIn(b"200 OK", resp_ok)
+            await asyncio.sleep(0.05)
+            self.assertEqual(synced, [["local-child", "local-ok"]])
+
+            resp_404 = await send_req(
+                b"DELETE /api/sessions/local-missing?profile=default HTTP/1.1\r\n"
+                b"Host: hermes.example.com\r\n"
+                b"X-Goog-IAP-JWT-Assertion: valid-owner-jwt\r\n\r\n"
+            )
+            self.assertIn(b"404 Not Found", resp_404)
+            await asyncio.sleep(0.05)
+            self.assertEqual(synced, [["local-child", "local-ok"]])
+        finally:
+            await proxy.close()
+            upstream_server.close()
+            await upstream_server.wait_closed()
+
 
 if __name__ == "__main__":
     unittest.main()
+

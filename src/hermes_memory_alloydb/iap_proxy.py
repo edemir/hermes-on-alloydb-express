@@ -33,7 +33,7 @@ import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Callable
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 logger = logging.getLogger(__name__)
 
@@ -591,6 +591,90 @@ async def _forward_request_body(
             remaining -= len(chunk)
 
 
+def extract_delete_session_id(method: str, path: str) -> str | None:
+    """Return the URL-decoded session ID for `DELETE /api/sessions/<id>`, else None."""
+    if method != "DELETE" or not path.startswith("/api/sessions/"):
+        return None
+    tail = path[len("/api/sessions/") :].strip("/")
+    if not tail or "/" in tail or tail in {"empty", "bulk-delete"}:
+        return None
+    decoded = unquote(tail).strip()
+    return decoded or None
+
+
+def _default_delete_sessions_in_alloydb(session_ids: list[str]) -> None:
+    """Idempotently remove deleted session IDs from AlloyDB Express (best-effort, fail-open)."""
+    try:
+        from .config import AlloyDBConfig
+        from .db import AlloyDBPool
+        from .ledger import AlloyDBLedger
+
+        cfg = AlloyDBConfig.resolve(hermes_home=os.environ.get("HERMES_HOME"))
+        if cfg is None:
+            return
+        AlloyDBLedger(AlloyDBPool.get_shared(cfg)).delete_sessions(session_ids)
+    except Exception as exc:
+        logger.warning("Failed to sync deleted sessions %s to AlloyDB Express: %s", session_ids, exc)
+
+
+async def _pipe_delete_response_and_sync(
+    upstream_reader: asyncio.StreamReader,
+    client_writer: asyncio.StreamWriter,
+    session_id: str,
+    on_session_deleted: Callable[[list[str]], None] | None,
+) -> None:
+    """Forward upstream DELETE /api/sessions/<id> response verbatim and sync deletions on 200/204."""
+    try:
+        head = await upstream_reader.readuntil(b"\r\n\r\n")
+    except asyncio.IncompleteReadError as exc:
+        if exc.partial:
+            client_writer.write(exc.partial)
+            await client_writer.drain()
+        return
+
+    head_text = head[:-4].decode("latin-1")
+    lines = head_text.split("\r\n")
+    status_parts = lines[0].split(" ", 2) if lines else []
+    status_code = status_parts[1] if len(status_parts) >= 2 else ""
+
+    hdr_map: dict[str, str] = {}
+    for line in lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            hdr_map[k.strip().lower()] = v.strip()
+
+    client_writer.write(head)
+    await client_writer.drain()
+
+    if status_code not in {"200", "204"} or on_session_deleted is None:
+        await _pipe_stream(upstream_reader, client_writer)
+        return
+
+    body_chunks = bytearray()
+    while True:
+        chunk = await upstream_reader.read(STREAM_CHUNK_BYTES)
+        if not chunk:
+            break
+        client_writer.write(chunk)
+        await client_writer.drain()
+        if len(body_chunks) < 65_536:
+            body_chunks.extend(chunk)
+
+    ids_to_delete: list[str] = [session_id]
+    if body_chunks and "json" in hdr_map.get("content-type", "").lower():
+        try:
+            payload = json.loads(body_chunks.decode("utf-8", errors="ignore"))
+            if isinstance(payload, dict):
+                for extra in payload.get("deleted_ids") or ():
+                    if isinstance(extra, str) and extra.strip():
+                        ids_to_delete.append(extra.strip())
+        except Exception:
+            pass
+
+    deduped = sorted(set(ids_to_delete))
+    asyncio.create_task(asyncio.to_thread(on_session_deleted, deduped))
+
+
 class IAPReverseProxy:
     """Async HTTP/1.1 + WebSocket reverse proxy enforcing Google Cloud IAP SSO."""
 
@@ -599,6 +683,7 @@ class IAPReverseProxy:
         config: ProxyConfig,
         *,
         verifier: Callable[[str | None], dict[str, Any]] | None = None,
+        on_session_deleted: Callable[[list[str]], None] | None = None,
     ) -> None:
         self._config = config
         self._jwt_verifier: IAPJWTVerifier | None = None
@@ -610,6 +695,9 @@ class IAPReverseProxy:
                 audience=config.audience,
             )
             self._verify_fn = self._jwt_verifier.verify
+        self._on_session_deleted = (
+            on_session_deleted if on_session_deleted is not None else _default_delete_sessions_in_alloydb
+        )
         self._server: asyncio.AbstractServer | None = None
         self._warm_task: asyncio.Task[Any] | None = None
 
@@ -690,6 +778,7 @@ class IAPReverseProxy:
                 and self._config.enable_spa_handoff
                 and is_html_document_request(method, path_only, headers)
             )
+            delete_session_id = None if is_ws else extract_delete_session_id(method, path_only)
             upstream_target = inject_ws_token(target, self._config.session_token) if is_ws else target
             upstream_headers = rewrite_request_headers(
                 headers,
@@ -697,7 +786,7 @@ class IAPReverseProxy:
                 upstream_port=self._config.upstream_port,
                 session_token=self._config.session_token,
                 is_websocket=is_ws,
-                strip_accept_encoding=inject_spa_html,
+                strip_accept_encoding=inject_spa_html or delete_session_id is not None,
             )
 
             try:
@@ -730,6 +819,13 @@ class IAPReverseProxy:
                         upstream_reader,
                         client_writer,
                         self._config.session_token,
+                    )
+                elif delete_session_id is not None:
+                    await _pipe_delete_response_and_sync(
+                        upstream_reader,
+                        client_writer,
+                        delete_session_id,
+                        self._on_session_deleted,
                     )
                 else:
                     await _pipe_stream(upstream_reader, client_writer)

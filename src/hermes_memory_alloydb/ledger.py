@@ -819,6 +819,22 @@ class AlloyDBLedger:
                 events_by_session[sid].append(ev)
         return sessions, events_by_session
 
+    def delete_sessions(self, session_ids: list[str] | tuple[str, ...]) -> int:
+        """Permanently delete one or more sessions (and cascading events/checkpoints) from AlloyDB Express."""
+        cleaned = sorted({str(sid).strip() for sid in (session_ids or ()) if str(sid or "").strip()})
+        if not cleaned:
+            return 0
+        with self._pool.transaction(
+            statement_timeout_ms=self._config.sql_query_timeout_ms,
+        ) as cur:
+            cur.execute(
+                "DELETE FROM hermes_sessions WHERE session_id = ANY(%s)",
+                (cleaned,),
+            )
+            deleted = max(0, int(getattr(cur, "rowcount", 0) or 0))
+        logger.info("[alloydb-delete] deleted=%d requested=%d ids=%s", deleted, len(cleaned), cleaned)
+        return deleted
+
     # ------------------------------------------------------------------
     # Hatchery's 4 Read-Only Agent Query Tools
     # ------------------------------------------------------------------

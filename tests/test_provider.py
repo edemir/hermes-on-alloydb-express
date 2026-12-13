@@ -754,6 +754,95 @@ class TestAlloyDBMemoryProvider(unittest.TestCase):
                 run_admin_migrate(db_pool, AlloyDBLedger(db_pool), runtime_role="sa-hermes-runtime@my-proj.iam")
         AlloyDBLedger.clear_iceberg_cache()
 
+    def test_hydrate_normalizes_local_sessions_for_authority_and_delete_propagation(self) -> None:
+        from unittest.mock import patch
+
+        from hermes_memory_alloydb import _on_session_delete, register
+        from hermes_memory_alloydb.bootstrap_home import _normalize_hydrated_session_fields
+        from hermes_memory_alloydb.config import AlloyDBConfig
+        from hermes_memory_alloydb.db import AlloyDBPool
+        from hermes_memory_alloydb.ledger import AlloyDBLedger
+
+        # Local/webapp sessions must hydrate as unrouted gui history owned by uid:<n>
+        src, skey, uid = _normalize_hydrated_session_fields(
+            {
+                "session_id": "local-bb2acdd4b17ac999",
+                "platform": "local",
+                "gateway_session_key": "agent:main:local:bb2acdd4",
+                "user_id": None,
+            },
+            owner_subject="uid:1000",
+        )
+        self.assertEqual((src, skey, uid), ("gui", None, "uid:1000"))
+
+        # Desktop sessions with stale gateway_session_key also normalize cleanly
+        src2, skey2, uid2 = _normalize_hydrated_session_fields(
+            {
+                "session_id": "local-8811e0bf",
+                "platform": "desktop",
+                "gateway_session_key": "agent:main:desktop:8811",
+                "user_id": "auth:v1:[\"session-token\",\"\",\"owner\"]",
+            },
+            owner_subject="uid:1000",
+        )
+        self.assertEqual((src2, skey2, uid2), ("gui", None, "uid:1000"))
+
+        # Messaging platforms keep their platform, session_key, and user_id intact
+        src3, skey3, uid3 = _normalize_hydrated_session_fields(
+            {
+                "session_id": "tg-123",
+                "platform": "telegram",
+                "gateway_session_key": "agent:main:telegram:dm:42",
+                "user_id": "telegram:42",
+            },
+            owner_subject="uid:1000",
+        )
+        self.assertEqual((src3, skey3, uid3), ("telegram", "agent:main:telegram:dm:42", "telegram:42"))
+
+        # Ledger delete_sessions executes DELETE FROM hermes_sessions WHERE session_id = ANY(%s)
+        pool = FakePool()
+        dsn = "postgresql://sa@127.0.0.1:5432/postgres?connect_timeout=35"
+        ledger = AlloyDBLedger(AlloyDBPool(AlloyDBConfig(dsn=dsn), pool_override=pool))
+        deleted = ledger.delete_sessions(["local-a", "local-b", "local-a", ""])
+        self.assertGreaterEqual(deleted, 0)
+        self.assertTrue(
+            any(
+                "DELETE FROM hermes_sessions WHERE session_id = ANY(%s)" in sql
+                and params == (["local-a", "local-b"],)
+                for sql, params in pool.executed
+            )
+        )
+
+        # Plugin register(ctx) registers the on_session_delete hook
+        hooks: dict[str, Any] = {}
+
+        class HookCtx:
+            def __init__(self) -> None:
+                self.providers: list[Any] = []
+
+            def register_memory_provider(self, prov: Any) -> None:
+                self.providers.append(prov)
+
+            def register_hook(self, name: str, fn: Any) -> None:
+                hooks[name] = fn
+
+        ctx = HookCtx()
+        register(ctx)
+        self.assertEqual(len(ctx.providers), 1)
+        self.assertIn("on_session_delete", hooks)
+
+        # Archive events must NOT delete from AlloyDB; delete events DO delete
+        with patch("hermes_memory_alloydb.AlloyDBLedger.delete_sessions") as mock_del, patch(
+            "hermes_memory_alloydb.AlloyDBConfig.resolve",
+            return_value=AlloyDBConfig(dsn=dsn),
+        ), patch("hermes_memory_alloydb.AlloyDBPool.get_shared", return_value=AlloyDBPool(AlloyDBConfig(dsn=dsn), pool_override=pool)):
+            _on_session_delete(session_id="local-keep", reason="archive")
+            mock_del.assert_not_called()
+
+            _on_session_delete(session_id="local-del", deleted_ids=["local-child"], reason="delete")
+            mock_del.assert_called_once_with(["local-child", "local-del"])
+
 
 if __name__ == "__main__":
     unittest.main()
+

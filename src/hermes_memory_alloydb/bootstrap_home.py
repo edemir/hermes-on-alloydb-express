@@ -75,12 +75,58 @@ def find_sql_dir() -> Path:
     )
 
 
+_LOCAL_WEBAPP_PLATFORMS = frozenset({"", "local", "desktop", "gui", "webapp", "web", "unknown"})
+_LOCAL_LEGACY_SURFACES = frozenset({"cli", "tui", "gui", "desktop", "oneshot", "tool", "acp"})
+
+
+def _resolve_local_owner_subject() -> str | None:
+    """Return Hermes's host owner subject (`uid:<n>`) so hydrated local rows pass HTTP delete/resume auth."""
+    try:
+        from gateway.owner_identity import host_owner_subject  # type: ignore[import-not-found]
+
+        subject = host_owner_subject()
+        if subject:
+            return str(subject)
+    except Exception:
+        pass
+    if hasattr(os, "getuid"):
+        return f"uid:{os.getuid()}"
+    return None
+
+
+def _normalize_hydrated_session_fields(
+    sess: dict[str, Any],
+    *,
+    owner_subject: str | None,
+) -> tuple[str, str | None, str | None]:
+    """Return `(source, session_key, user_id)` compatible with Hermes's SQLite session authority.
+
+    Hermes's `persistence/sqlite/authority` rejects hydrated `local-*` / webapp rows
+    with `404 not_found` / `resume_failed: not found` if:
+      - `source` is `"local"` (in `NOT_CLIENT_LABELS`, not `LEGACY_LOCAL_SOURCES`),
+      - `session_key` is populated without a local `state_meta` policy receipt, or
+      - `user_id` is empty when an HTTP `DELETE`/`PATCH` arrives (`require_history_claim`).
+
+    Normalizing local/webapp rows to `source="gui"`, `session_key=None`, and
+    `user_id=host_owner_subject()` makes hydrated sessions cleanly resumable,
+    renamable, and deletable across cold restarts.
+    """
+    sid = str(sess.get("session_id") or "")
+    raw_platform = str(sess.get("platform") or "").strip().lower()
+    is_local = sid.startswith("local-") or raw_platform in _LOCAL_WEBAPP_PLATFORMS or raw_platform in _LOCAL_LEGACY_SURFACES
+    if is_local:
+        source = "gui" if (raw_platform in _LOCAL_WEBAPP_PLATFORMS or sid.startswith("local-")) else raw_platform
+        return source, None, owner_subject or sess.get("user_id")
+    return raw_platform or "gui", sess.get("gateway_session_key"), sess.get("user_id")
+
+
 def hydrate_sqlite_cache_from_db(
     ledger: AlloyDBLedger,
     hermes_home: str | Path,
     *,
     max_sessions: int = 200,
     store_opener: Callable[[Path], tuple[Any, Any, Any]] | None = None,
+    owner_subject: str | None = None,
 ) -> tuple[int, int]:
     """Rebuild Hermes's disposable local `state.db` UI cache from AlloyDB Express.
 
@@ -116,6 +162,7 @@ def hydrate_sqlite_cache_from_db(
         new_session_cls = NewSession
         new_message_cls = NewMessage
 
+    resolved_owner = owner_subject if owner_subject is not None else _resolve_local_owner_subject()
     hydrated_sessions = 0
     hydrated_messages = 0
     known_ids: set[str] = set()
@@ -138,14 +185,18 @@ def hydrate_sqlite_cache_from_db(
             if parent_id and str(parent_id) not in known_ids:
                 parent_id = None
 
+            source, session_key, user_id = _normalize_hydrated_session_fields(
+                sess,
+                owner_subject=resolved_owner,
+            )
             spec = new_session_cls(
                 session_id=sid,
-                source=str(sess.get("platform") or "desktop"),
+                source=source,
                 model=sess.get("model"),
                 cwd=sess.get("cwd"),
                 parent_session_id=str(parent_id) if parent_id else None,
-                session_key=sess.get("gateway_session_key"),
-                user_id=sess.get("user_id"),
+                session_key=session_key,
+                user_id=user_id,
                 display_name=sess.get("user_name"),
             )
             store.sessions.create(spec)
