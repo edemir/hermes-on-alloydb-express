@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -100,6 +101,9 @@ class AlloyDBLedger:
     """Encapsulates all SQL reads/writes against a single-owner AlloyDB Express ledger."""
 
     _BM25_CACHE_TTL_SEC = 600.0
+    _SEMANTIC_MIN_TIMEOUT_MS = 25_000
+    _bm25_cache_lock = threading.Lock()
+    _bm25_unavailable_by_dsn: dict[str, float] = {}
 
     def __init__(
         self,
@@ -110,7 +114,21 @@ class AlloyDBLedger:
         self._pool = pool
         self._config: AlloyDBConfig = pool.config
         self._media_uploader = media_uploader
-        self._bm25_unavailable_until: float = 0.0
+
+    @classmethod
+    def clear_bm25_cache(cls) -> None:
+        """Reset cached BM25 availability state (primarily for tests)."""
+        with cls._bm25_cache_lock:
+            cls._bm25_unavailable_by_dsn.clear()
+
+    def _is_bm25_cached_unavailable(self) -> bool:
+        with self._bm25_cache_lock:
+            until = self._bm25_unavailable_by_dsn.get(self._config.dsn, 0.0)
+        return time.monotonic() < until
+
+    def _mark_bm25_unavailable(self) -> None:
+        with self._bm25_cache_lock:
+            self._bm25_unavailable_by_dsn[self._config.dsn] = time.monotonic() + self._BM25_CACHE_TTL_SEC
 
     # ------------------------------------------------------------------
     # Schema Migration
@@ -1044,9 +1062,8 @@ class AlloyDBLedger:
 
         # Skip BM25 probe during the 10-minute TTL window after observing it unavailable
         # (e.g., <2,000 rows where 002_optional_scann_and_bm25.sql is not yet applied)
-        # so repeat searches avoid a wasted failed SQL round-trip + rollback.
-        now_mono = time.monotonic()
-        try_bm25 = self._config.enable_bm25 and (now_mono >= self._bm25_unavailable_until)
+        # so repeat searches across sessions avoid a wasted failed SQL round-trip + rollback.
+        try_bm25 = self._config.enable_bm25 and not self._is_bm25_cached_unavailable()
         fallback_reasons: list[str] = []
         if self._config.enable_bm25 and not try_bm25:
             fallback_reasons.append("bm25: skipped (cached unavailable on <2,000-row table)")
@@ -1068,22 +1085,33 @@ class AlloyDBLedger:
         bm25_failed_this_call = False
         last_exc: Exception | None = None
         for use_bm25, use_sem in attempts:
+            if use_bm25 and bm25_failed_this_call:
+                continue
             channels = self._channels_for(use_bm25, use_sem)
             sql = self.build_search_sql(
                 use_bm25=use_bm25,
                 use_semantic=use_sem,
                 filter_clauses=filter_clauses,
             )
+            # Semantic search invokes AlloyDB's remote Vertex AI gRPC call via
+            # google_ml.embedding(). Allow a 25s cold-channel window and omit
+            # SET LOCAL TRANSACTION READ ONLY on this hardcoded parameterized SELECT
+            # (arbitrary user SQL in run_read_only_sql still enforces READ ONLY).
+            timeout_ms = (
+                max(self._config.sql_query_timeout_ms, self._SEMANTIC_MIN_TIMEOUT_MS)
+                if use_sem
+                else self._config.sql_query_timeout_ms
+            )
             try:
                 with self._pool.transaction(
-                    read_only=True,
-                    statement_timeout_ms=self._config.sql_query_timeout_ms,
+                    read_only=not use_sem,
+                    statement_timeout_ms=timeout_ms,
                 ) as cur:
                     cur.execute(sql, params)
                     rows = _rows_to_dicts(cur)
 
                 if bm25_failed_this_call and not use_bm25:
-                    self._bm25_unavailable_until = time.monotonic() + self._BM25_CACHE_TTL_SEC
+                    self._mark_bm25_unavailable()
 
                 for row in rows:
                     matched = [
@@ -1112,11 +1140,21 @@ class AlloyDBLedger:
                 last_exc = exc
                 if not use_bm25 and not use_sem:
                     raise
+                err_first_line = str(exc).splitlines()[0][:160]
+                err_low = err_first_line.lower()
                 if use_bm25:
                     bm25_failed_this_call = True
-                reason = f"{'+'.join(channels)}: {str(exc).splitlines()[0][:160]}"
+                    if "<@>" in err_low or "operator does not exist" in err_low or "pg_textsearch" in err_low or "bm25" in err_low:
+                        self._mark_bm25_unavailable()
+                reason = f"{'+'.join(channels)}: {err_first_line}"
                 fallback_reasons.append(reason)
-                logger.debug("Hybrid channel set %s unavailable (%s); trying next fallback.", channels, exc)
+                if use_sem and not use_bm25:
+                    logger.warning(
+                        "[alloydb-search] Semantic channel failed (%s); falling back to lexical-only.",
+                        err_first_line,
+                    )
+                else:
+                    logger.debug("Hybrid channel set %s unavailable (%s); trying next fallback.", channels, exc)
 
         if last_exc:
             raise last_exc

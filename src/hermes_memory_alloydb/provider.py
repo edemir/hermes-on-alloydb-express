@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sys
 import threading
 import time
 from pathlib import Path
@@ -16,6 +17,20 @@ from .media import UploaderFn
 from .sql_guard import ReadOnlySQLViolation
 
 logger = logging.getLogger(__name__)
+
+
+def _ensure_package_logging() -> None:
+    """Attach a dedicated INFO stderr handler so `[alloydb-*]` logs appear even when Hermes sets root=WARNING."""
+    pkg_logger = logging.getLogger("hermes_memory_alloydb")
+    pkg_logger.setLevel(logging.INFO)
+    if not any(getattr(h, "_hermes_alloydb_handler", False) for h in pkg_logger.handlers):
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setLevel(logging.INFO)
+        handler.setFormatter(logging.Formatter("[hermes-alloydb] %(levelname)s %(message)s"))
+        setattr(handler, "_hermes_alloydb_handler", True)
+        pkg_logger.addHandler(handler)
+    pkg_logger.propagate = False
+
 
 # Gracefully inherit Hermes's MemoryProvider ABC when running inside Hermes Agent,
 # while remaining importable and unit-testable standalone.
@@ -77,6 +92,7 @@ class AlloyDBMemoryProvider(_HermesBase):
         # Profile-scoped state bound exclusively during initialize().
         self._config: AlloyDBConfig | None = None
         self._pool: AlloyDBPool | None = None
+        self._owns_pool: bool = False
         self._ledger: AlloyDBLedger | None = None
         self._hermes_home: Path | None = None
         self._session_id: str = ""
@@ -124,12 +140,15 @@ class AlloyDBMemoryProvider(_HermesBase):
                 "Set HERMES_ALLOYDB_DSN (or DATABASE_URL) or configure $HERMES_HOME/alloydb.json."
             )
 
-        self._pool = AlloyDBPool(self._config, pool_override=self._pool_override)
+        if self._pool_override is not None:
+            self._pool = AlloyDBPool(self._config, pool_override=self._pool_override)
+            self._owns_pool = True
+        else:
+            self._pool = AlloyDBPool.get_shared(self._config)
+            self._owns_pool = False
         self._ledger = AlloyDBLedger(self._pool, media_uploader=self._media_uploader)
 
-        pkg_logger = logging.getLogger("hermes_memory_alloydb")
-        if pkg_logger.level == logging.NOTSET:
-            pkg_logger.setLevel(logging.INFO)
+        _ensure_package_logging()
         logger.info(
             "[alloydb-init] session=%s platform=%s context=%s bm25=%s embeddings=%s model=%s",
             self._session_id or "-",
@@ -345,10 +364,10 @@ class AlloyDBMemoryProvider(_HermesBase):
                 logger.warning("AlloyDB on_session_end file sync failed: %s", exc)
 
     def shutdown(self) -> None:
-        """Drain background writer and close pool (0 lingering connections)."""
+        """Drain background writer and close owned pool (shared pools auto-idle to 0 via min_size=0)."""
         if self._sync_thread and self._sync_thread.is_alive():
             self._sync_thread.join(timeout=10.0)
-        if self._pool is not None:
+        if self._pool is not None and self._owns_pool:
             self._pool.close()
 
     # ------------------------------------------------------------------
@@ -510,11 +529,14 @@ class AlloyDBMemoryProvider(_HermesBase):
                     before=safe_args.get("before"),
                     limit=int(safe_args.get("limit", 15)),
                 )
+                hits_list = res.get("hits") or []
+                sem_hits = sum(1 for h in hits_list if "semantic" in (h.get("matched_channels") or ()))
                 logger.info(
-                    "[alloydb-tool] alloydb_search_events query=%r channels=%s hits=%d elapsed_ms=%.1f fallbacks=%d",
+                    "[alloydb-tool] alloydb_search_events query=%r channels=%s hits=%d semantic_hits=%d elapsed_ms=%.1f fallbacks=%d",
                     query_text[:80],
                     ",".join(res.get("channels_used") or []),
                     int(res.get("count", 0)),
+                    sem_hits,
                     float(res.get("elapsed_ms", 0.0)),
                     len(res.get("fallback_reasons") or []),
                 )

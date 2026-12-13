@@ -537,6 +537,7 @@ class TestAlloyDBMemoryProvider(unittest.TestCase):
             def connection(self) -> Iterator[FakeConn]:
                 yield NoBM25Conn(self)
 
+        AlloyDBLedger.clear_bm25_cache()
         pool = NoBM25Pool()
         dsn = "postgresql://sa@127.0.0.1:5432/postgres?connect_timeout=35"
         prov = self._make_provider(pool, dsn=dsn)
@@ -557,8 +558,17 @@ class TestAlloyDBMemoryProvider(unittest.TestCase):
             self.assertAlmostEqual(out["hits"][0]["semantic_distance"], 0.1823)
             self.assertGreaterEqual(out["elapsed_ms"], 0.0)
             self.assertTrue(
-                any("[alloydb-tool] alloydb_search_events" in line and "channels=fts,trgm,semantic" in line for line in logs.output)
+                any(
+                    "[alloydb-tool] alloydb_search_events" in line
+                    and "channels=fts,trgm,semantic" in line
+                    and "semantic_hits=1" in line
+                    for line in logs.output
+                )
             )
+            # Semantic search gets >=25s timeout without READ ONLY so cold google_ml gRPC never stalls
+            sem_preambles = [sql for sql, _ in pool.executed if "SET LOCAL statement_timeout = 25000" in sql]
+            self.assertGreaterEqual(len(sem_preambles), 1)
+            self.assertFalse(any("READ ONLY" in sql for sql in sem_preambles))
 
             # Second search must skip the doomed BM25 probe via TTL cache (zero extra <@> attempts!)
             bm25_attempts_before = sum(1 for sql, _ in pool.executed if "<@>" in sql)
@@ -568,15 +578,54 @@ class TestAlloyDBMemoryProvider(unittest.TestCase):
             self.assertEqual(out2["channels_used"], ["fts", "trgm", "semantic"])
             self.assertTrue(any("cached unavailable" in r for r in out2["fallback_reasons"]))
 
-        # Also verify direct ledger search_events_detailed + auto-inferred dim for gemini-embedding-001
+        # A brand-new AlloyDBLedger on the SAME DSN (new chat session) shares the BM25 TTL cache!
         cfg = AlloyDBConfig.resolve(
             env={"HERMES_ALLOYDB_DSN": dsn, "HERMES_ALLOYDB_EMBEDDING_MODEL": "gemini-embedding-001", "HERMES_ALLOYDB_ENABLE_EMBEDDINGS": "true"}
         )
         self.assertIsNotNone(cfg)
         self.assertEqual(cfg.embedding_dim, 3072)  # type: ignore[union-attr]
-        ledger = AlloyDBLedger(AlloyDBPool(cfg, pool_override=NoBM25Pool()))  # type: ignore[arg-type]
+        pool2 = NoBM25Pool()
+        ledger = AlloyDBLedger(AlloyDBPool(cfg, pool_override=pool2))  # type: ignore[arg-type]
         detailed = ledger.search_events_detailed("coffee")
         self.assertEqual(detailed["channels_used"], ["fts", "trgm", "semantic"])
+        self.assertEqual(sum(1 for sql, _ in pool2.executed if "<@>" in sql), 0)
+
+        # If BOTH BM25 and semantic fail, BM25 must NOT be retried a second time in the same call
+        class NoBM25NoSemCursor(FakeCursor):
+            def execute(self, sql: str, params: Any = None) -> None:
+                self._pool.executed.append((sql.strip(), params))
+                if "<@>" in sql:
+                    raise RuntimeError("operator does not exist: text <@> text")
+                if "public.embedding(" in sql:
+                    raise RuntimeError("canceling statement due to statement timeout")
+                super().execute(sql, params)
+
+        class NoBM25NoSemConn(FakeConn):
+            def cursor(self) -> FakeCursor:
+                return NoBM25NoSemCursor(self._pool)
+
+        class NoBM25NoSemPool(FakePool):
+            @contextmanager
+            def connection(self) -> Iterator[FakeConn]:
+                yield NoBM25NoSemConn(self)
+
+        AlloyDBLedger.clear_bm25_cache()
+        pool3 = NoBM25NoSemPool()
+        ledger3 = AlloyDBLedger(AlloyDBPool(cfg, pool_override=pool3))  # type: ignore[arg-type]
+        with self.assertLogs("hermes_memory_alloydb.ledger", level="WARNING") as warn_logs:
+            res3 = ledger3.search_events_detailed("coffee")
+        self.assertEqual(res3["channels_used"], ["fts", "trgm"])
+        self.assertEqual(sum(1 for sql, _ in pool3.executed if "<@>" in sql), 1)
+        self.assertTrue(any("[alloydb-search]" in line for line in warn_logs.output))
+
+        # Shared pool registry reuses the same pool per config key and cleans up via close_shared_pools
+        from hermes_memory_alloydb.db import close_shared_pools
+
+        close_shared_pools()
+        sp1 = AlloyDBPool.get_shared(cfg)  # type: ignore[arg-type]
+        sp2 = AlloyDBPool.get_shared(cfg)  # type: ignore[arg-type]
+        self.assertIs(sp1, sp2)
+        close_shared_pools()
 
     def test_in_db_embedding_batch_write_and_nonfatal_failure(self) -> None:
         class EmbedCursor(FakeCursor):

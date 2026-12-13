@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import logging
 import threading
 from contextlib import contextmanager
@@ -10,6 +11,24 @@ from typing import Any, Iterator
 from .config import AlloyDBConfig
 
 logger = logging.getLogger(__name__)
+
+_SHARED_POOLS_LOCK = threading.Lock()
+_SHARED_POOLS: dict[tuple[str, int, int, int], "AlloyDBPool"] = {}
+
+
+def close_shared_pools() -> None:
+    """Close all process-shared AlloyDB pools cleanly on interpreter shutdown."""
+    with _SHARED_POOLS_LOCK:
+        pools = list(_SHARED_POOLS.values())
+        _SHARED_POOLS.clear()
+    for pool in pools:
+        try:
+            pool.close()
+        except Exception:
+            pass
+
+
+atexit.register(close_shared_pools)
 
 
 class AlloyDBPool:
@@ -28,6 +47,23 @@ class AlloyDBPool:
         self._pool = pool_override
         self._lock = threading.Lock()
         self._closed = False
+
+    @classmethod
+    def get_shared(cls, config: AlloyDBConfig) -> "AlloyDBPool":
+        """Return a process-shared scale-to-zero pool for `config` so chats reuse warm PG backends."""
+        key = (
+            config.dsn,
+            config.pool_max,
+            config.pool_max_idle_sec,
+            config.connect_timeout,
+        )
+        with _SHARED_POOLS_LOCK:
+            existing = _SHARED_POOLS.get(key)
+            if existing is not None and not existing._closed:
+                return existing
+            pool = cls(config)
+            _SHARED_POOLS[key] = pool
+            return pool
 
     @property
     def config(self) -> AlloyDBConfig:
