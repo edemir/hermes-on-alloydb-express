@@ -678,6 +678,82 @@ class TestAlloyDBMemoryProvider(unittest.TestCase):
         self.assertEqual(len(fail_pool.events), 2)
         self.assertTrue(any("[alloydb-embed]" in line for line in warn_logs.output))
 
+    def test_iceberg_auto_discovery_and_admin_registration(self) -> None:
+        from unittest.mock import patch
+
+        from hermes_memory_alloydb.bootstrap_home import run_admin_migrate
+        from hermes_memory_alloydb.config import AlloyDBConfig
+        from hermes_memory_alloydb.db import AlloyDBPool
+        from hermes_memory_alloydb.ledger import AlloyDBLedger
+
+        class IcebergCatalogCursor(FakeCursor):
+            def execute(self, sql: str, params: Any = None) -> None:
+                if "AM.AMNAME = 'ICEBERG'" in " ".join(sql.split()).upper():
+                    self._pool.executed.append((sql.strip(), params))
+                    self.description = [
+                        ("table_schema",),
+                        ("table_name",),
+                        ("description",),
+                        ("column_name",),
+                        ("data_type",),
+                    ]
+                    self._rows = [
+                        ("public", "iceberg_loop_traces", "Governed team loop traces; partitioned by dt_day.", "trace_id", "text"),
+                        ("public", "iceberg_loop_traces", "Governed team loop traces; partitioned by dt_day.", "dt_day", "date"),
+                        ("public", "iceberg_loop_traces", "Governed team loop traces; partitioned by dt_day.", "project_name", "text"),
+                        ("public", "iceberg_loop_traces", "Governed team loop traces; partitioned by dt_day.", "outcome", "text"),
+                        ("public", "iceberg_loop_traces", "Governed team loop traces; partitioned by dt_day.", "fix_summary", "text"),
+                    ]
+                    return
+                super().execute(sql, params)
+
+        class IcebergCatalogConn(FakeConn):
+            def cursor(self) -> FakeCursor:
+                return IcebergCatalogCursor(self._pool)
+
+        class IcebergCatalogPool(FakePool):
+            @contextmanager
+            def connection(self) -> Iterator[FakeConn]:
+                yield IcebergCatalogConn(self)
+
+        AlloyDBLedger.clear_iceberg_cache()
+        pool = IcebergCatalogPool()
+        dsn = "postgresql://sa@127.0.0.1:5432/postgres?connect_timeout=35"
+        prov = self._make_provider(pool, dsn=dsn)
+        prov.initialize("sess-iceberg", platform="desktop")
+
+        prompt = prov.system_prompt_block()
+        self.assertIn("[Governed Institutional Memory — Shared Apache Iceberg Lakehouse]", prompt)
+        self.assertIn("`public.iceberg_loop_traces`", prompt)
+        self.assertIn("Governed team loop traces; partitioned by dt_day.", prompt)
+        self.assertIn("dt_day (date)", prompt)
+        self.assertIn("fix_summary (text)", prompt)
+
+        # Second call hits class-level TTL cache (zero extra catalog queries)
+        cat_queries_before = sum(1 for sql, _ in pool.executed if "am.amname = 'iceberg'" in sql)
+        _ = prov.system_prompt_block()
+        cat_queries_after = sum(1 for sql, _ in pool.executed if "am.amname = 'iceberg'" in sql)
+        self.assertEqual(cat_queries_before, 1)
+        self.assertEqual(cat_queries_after, 1)
+
+        # Verify run_admin_migrate registers Iceberg table & rejects invalid URIs
+        admin_pool = FakePool()
+        db_pool = AlloyDBPool(AlloyDBConfig(dsn=dsn), pool_override=admin_pool)
+        with patch.dict(
+            "os.environ",
+            {"HERMES_ALLOYDB_ICEBERG_TRACES_URI": "gs://team-bucket/iceberg/autonomous_loop_traces"},
+        ):
+            run_admin_migrate(db_pool, AlloyDBLedger(db_pool), runtime_role="sa-hermes-runtime@my-proj.iam")
+        sqls = [s for s, _ in admin_pool.executed]
+        self.assertTrue(any("USING iceberg WITH" in s and "gs://team-bucket/iceberg/autonomous_loop_traces" in s for s in sqls))
+        self.assertTrue(any("COMMENT ON TABLE public.iceberg_loop_traces" in s for s in sqls))
+        self.assertTrue(any('GRANT SELECT ON TABLE public.iceberg_loop_traces TO "sa-hermes-runtime@my-proj.iam"' in s for s in sqls))
+
+        with patch.dict("os.environ", {"HERMES_ALLOYDB_ICEBERG_TRACES_URI": "gs://bad'quote"}):
+            with self.assertRaises(ValueError):
+                run_admin_migrate(db_pool, AlloyDBLedger(db_pool), runtime_role="sa-hermes-runtime@my-proj.iam")
+        AlloyDBLedger.clear_iceberg_cache()
+
 
 if __name__ == "__main__":
     unittest.main()

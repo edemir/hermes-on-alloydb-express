@@ -261,6 +261,67 @@ def run_admin_migrate(
             """
         )
 
+    iceberg_uri = os.environ.get("HERMES_ALLOYDB_ICEBERG_TRACES_URI", "").strip()
+    if iceberg_uri:
+        if not re.match(r"^(?:gs|bl)://[A-Za-z0-9._/\-]+$", iceberg_uri):
+            raise ValueError(f"Invalid HERMES_ALLOYDB_ICEBERG_TRACES_URI: {iceberg_uri!r}")
+        with pool.transaction() as cur:
+            cur.execute("DROP TABLE IF EXISTS public.iceberg_loop_traces")
+            cur.execute(
+                f"""
+                CREATE TABLE public.iceberg_loop_traces (
+                    trace_id        TEXT,
+                    dt_day          DATE,
+                    project_name    TEXT,
+                    agent_owner     TEXT,
+                    loop_type       TEXT,
+                    goal_summary    TEXT,
+                    outcome         TEXT,
+                    error_signature TEXT,
+                    fix_summary     TEXT,
+                    tools_used      TEXT,
+                    step_count      INTEGER,
+                    tokens_used     INTEGER,
+                    duration_ms     BIGINT,
+                    artifact_url    TEXT
+                ) USING iceberg WITH (
+                    uri = '{iceberg_uri}'
+                )
+                """
+            )
+            cur.execute(
+                """
+                COMMENT ON TABLE public.iceberg_loop_traces IS
+                    'Governed institutional memory: cleaned, redacted team autonomous loop traces, verified error fixes, postmortem lessons, and project reliability/cost metrics. Partitioned by dt_day.'
+                """
+            )
+            cur.execute(f"GRANT SELECT ON TABLE public.iceberg_loop_traces TO {quoted_role}")
+        logger.info("Registered Apache Iceberg institutional table public.iceberg_loop_traces (%s).", iceberg_uri)
+
+    # Ensure runtime role retains SELECT on any registered USING iceberg tables in public.
+    with pool.transaction() as cur:
+        cur.execute(
+            f"""
+            DO $$
+            DECLARE
+                rec RECORD;
+            BEGIN
+                FOR rec IN
+                    SELECT c.relname
+                      FROM pg_class c
+                      JOIN pg_namespace n ON n.oid = c.relnamespace
+                      JOIN pg_am am ON am.oid = c.relam
+                     WHERE n.nspname = 'public'
+                       AND am.amname = 'iceberg'
+                LOOP
+                    EXECUTE format('GRANT SELECT ON TABLE public.%I TO {quoted_role}', rec.relname);
+                END LOOP;
+            EXCEPTION WHEN OTHERS THEN
+                RAISE NOTICE 'Optional Iceberg SELECT grant skipped: %', SQLERRM;
+            END $$;
+            """
+        )
+
     logger.info(
         "Configured role %s (CONNECTION LIMIT %d + least-privilege DML & embedding grants on %d tables).",
         runtime_role,

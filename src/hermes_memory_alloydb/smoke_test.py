@@ -162,9 +162,31 @@ def run_live_smoke(
                         },
                     )
                 )
+                iceberg_info: list[dict[str, Any]] = []
+                if prov._ledger is not None:
+                    for itbl in prov._ledger.list_iceberg_tables(force_refresh=True):
+                        qname = itbl["qualified_name"]
+                        ic_res = json.loads(
+                            prov.handle_tool_call(
+                                "alloydb_sql_query",
+                                {"sql": f"SELECT COUNT(*) AS row_count FROM {qname}"},
+                            )
+                        )
+                        if "error" in ic_res:
+                            raise AssertionError(f"Iceberg streaming SELECT failed on {qname}: {ic_res}")
+                        iceberg_info.append(
+                            {
+                                "table": qname,
+                                "description": itbl.get("description", ""),
+                                "column_count": len(itbl.get("columns") or []),
+                                "row_count": ((ic_res.get("rows") or [{}])[0]).get("row_count"),
+                            }
+                        )
+
                 live_stats = {
                     "extensions": ext_res.get("rows", []),
                     "ledger_stats": (cnt_res.get("rows") or [{}])[0],
+                    "iceberg_tables": iceberg_info,
                 }
 
             return {

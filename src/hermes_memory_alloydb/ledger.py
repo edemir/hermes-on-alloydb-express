@@ -101,9 +101,12 @@ class AlloyDBLedger:
     """Encapsulates all SQL reads/writes against a single-owner AlloyDB Express ledger."""
 
     _BM25_CACHE_TTL_SEC = 600.0
+    _ICEBERG_CACHE_TTL_SEC = 300.0
     _SEMANTIC_MIN_TIMEOUT_MS = 25_000
     _bm25_cache_lock = threading.Lock()
     _bm25_unavailable_by_dsn: dict[str, float] = {}
+    _iceberg_cache_lock = threading.Lock()
+    _iceberg_tables_by_dsn: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 
     def __init__(
         self,
@@ -120,6 +123,12 @@ class AlloyDBLedger:
         """Reset cached BM25 availability state (primarily for tests)."""
         with cls._bm25_cache_lock:
             cls._bm25_unavailable_by_dsn.clear()
+
+    @classmethod
+    def clear_iceberg_cache(cls) -> None:
+        """Reset cached Iceberg catalog discovery state (primarily for tests)."""
+        with cls._iceberg_cache_lock:
+            cls._iceberg_tables_by_dsn.clear()
 
     def _is_bm25_cached_unavailable(self) -> bool:
         with self._bm25_cache_lock:
@@ -1277,3 +1286,69 @@ class AlloyDBLedger:
             "truncated_at": row_cap if len(rows) >= row_cap else None,
             "rows": rows,
         }
+
+    def list_iceberg_tables(self, *, force_refresh: bool = False) -> list[dict[str, Any]]:
+        """Auto-discover registered AlloyDB PG 18 `USING iceberg` tables, comments, and columns."""
+        now = time.monotonic()
+        if not force_refresh:
+            with self._iceberg_cache_lock:
+                cached = self._iceberg_tables_by_dsn.get(self._config.dsn)
+                if cached is not None and now < cached[0]:
+                    return [dict(item) for item in cached[1]]
+
+        sql = """
+            SELECT n.nspname AS table_schema,
+                   c.relname AS table_name,
+                   COALESCE(obj_description(c.oid, 'pg_class'), '') AS description,
+                   a.attname AS column_name,
+                   format_type(a.atttypid, a.atttypmod) AS data_type
+              FROM pg_class c
+              JOIN pg_namespace n ON n.oid = c.relnamespace
+              JOIN pg_am am ON am.oid = c.relam
+              JOIN pg_attribute a ON a.attrelid = c.oid
+             WHERE am.amname = 'iceberg'
+               AND c.relkind IN ('r', 'p')
+               AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+               AND a.attnum > 0
+               AND NOT a.attisdropped
+             ORDER BY n.nspname, c.relname, a.attnum
+        """
+        tables: dict[tuple[str, str], dict[str, Any]] = {}
+        try:
+            with self._pool.transaction(
+                read_only=True,
+                statement_timeout_ms=min(self._config.sql_query_timeout_ms, 5_000),
+            ) as cur:
+                cur.execute(sql)
+                rows = _rows_to_dicts(cur)
+            for row in rows:
+                schema = str(row.get("table_schema") or "public")
+                tname = str(row.get("table_name") or "")
+                if not tname:
+                    continue
+                key = (schema, tname)
+                entry = tables.setdefault(
+                    key,
+                    {
+                        "schema": schema,
+                        "table": tname,
+                        "qualified_name": f"{schema}.{tname}",
+                        "description": str(row.get("description") or "").strip(),
+                        "columns": [],
+                    },
+                )
+                col_name = str(row.get("column_name") or "")
+                col_type = str(row.get("data_type") or "")
+                if col_name:
+                    entry["columns"].append({"name": col_name, "type": col_type})
+        except Exception as exc:
+            logger.debug("Iceberg table discovery skipped: %s", exc)
+            return []
+
+        result = list(tables.values())
+        with self._iceberg_cache_lock:
+            self._iceberg_tables_by_dsn[self._config.dsn] = (
+                time.monotonic() + self._ICEBERG_CACHE_TTL_SEC,
+                result,
+            )
+        return [dict(item) for item in result]

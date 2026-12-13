@@ -24,7 +24,7 @@ def _ensure_package_logging() -> None:
     pkg_logger = logging.getLogger("hermes_memory_alloydb")
     pkg_logger.setLevel(logging.INFO)
     if not any(getattr(h, "_hermes_alloydb_handler", False) for h in pkg_logger.handlers):
-        handler = logging.StreamHandler(sys.stderr)
+        handler = logging.StreamHandler(sys.__stderr__ or sys.stderr)
         handler.setLevel(logging.INFO)
         handler.setFormatter(logging.Formatter("[hermes-alloydb] %(levelname)s %(message)s"))
         setattr(handler, "_hermes_alloydb_handler", True)
@@ -191,9 +191,48 @@ class AlloyDBMemoryProvider(_HermesBase):
         self._last_author_name = kwargs.get("author_name") or self._user_name
         self._last_author_is_bot = bool(kwargs.get("author_is_bot", False))
 
+    @staticmethod
+    def _format_iceberg_prompt_block(iceberg_tables: list[dict[str, Any]]) -> str:
+        """Render discovered `USING iceberg` tables with crisp 3-tier institutional memory routing guidance."""
+        lines = [
+            "[Governed Institutional Memory — Shared Apache Iceberg Lakehouse]",
+            "Separate private episodic memory from cleaned, governed institutional memory:",
+            "- Private Episodic Memory (`alloydb_search_events` / `alloydb_read_window` on `hermes_events`): "
+            "your owner's personal raw chats, preferences, drafts, and past conversations.",
+            "- Governed Institutional Memory (`alloydb_sql_query` on the read-only Apache Iceberg tables below): "
+            "curated team-wide verified knowledge — resolved autonomous loop traces, known error signatures & verified fixes, "
+            "postmortems, runbooks, and project operational/cost metrics.",
+            "Automatically consult these Iceberg tables via `alloydb_sql_query` (without waiting for the user to mention Iceberg or SQL) whenever:",
+            "1. Pre-flight: before starting a multi-step autonomous loop, deployment, or investigation on a project — check recent outcomes, known failure modes, and verified fixes.",
+            "2. Troubleshooting / Errors: whenever hitting a build, test, IAM, SQL, or runtime error — search for a matching `error_signature` with `outcome = 'SUCCESS'` to reuse a teammate's verified fix.",
+            "3. Team / Project / Operational Questions: whenever asked about project reliability, failure trends, latency, costs, or cross-agent history — query Iceberg and correlate with personal chat context from `alloydb_search_events` when helpful.",
+            "Query guardrails (AlloyDB Express Direct Scan): always filter on date/partition columns when present (e.g. `WHERE dt_day >= CURRENT_DATE - 30`), project explicit columns, and keep `LIMIT <= 50`.",
+            "Registered Iceberg tables:",
+        ]
+        for tbl in iceberg_tables:
+            qname = str(tbl.get("qualified_name") or tbl.get("table") or "")
+            desc = str(tbl.get("description") or "").strip()
+            cols = ", ".join(
+                f"{c['name']} ({c['type']})"
+                for c in (tbl.get("columns") or [])
+                if c.get("name")
+            )
+            header = f"- `{qname}`" + (f" — {desc}" if desc else "")
+            lines.append(header)
+            if cols:
+                lines.append(f"  Columns: {cols}")
+        return "\n".join(lines)
+
     def system_prompt_block(self) -> str:
-        """Inject static guidance (plus optional L0 hydration if configured)."""
+        """Inject static guidance, discovered Iceberg institutional memory catalog, and optional L0 hydration."""
         parts = [SYSTEM_PROMPT_GUIDANCE]
+        if self._ledger:
+            try:
+                iceberg_tables = self._ledger.list_iceberg_tables()
+                if iceberg_tables:
+                    parts.append(self._format_iceberg_prompt_block(iceberg_tables))
+            except Exception as exc:
+                logger.debug("Skipping Iceberg prompt block: %s", exc)
         if self._config and self._config.hydrate_l0_into_prompt and self._ledger:
             try:
                 l0 = self._ledger.list_active_l0_memory()
@@ -478,9 +517,11 @@ class AlloyDBMemoryProvider(_HermesBase):
                 "name": "alloydb_sql_query",
                 "description": (
                     "Run a strictly READ-ONLY PostgreSQL 18 SQL query (SELECT / WITH) over your dedicated "
-                    "Hermes event ledger tables: `hermes_sessions`, `hermes_events`, `hermes_checkpoints`, "
-                    "`hermes_memory_entries`, `hermes_agent_files`, `hermes_media_objects`. Use for joins, "
-                    "timelines, aggregations, JSONB tool_calls inspection, or recursive parent_session_id lineage."
+                    "Hermes event ledger tables (`hermes_sessions`, `hermes_events`, `hermes_checkpoints`, "
+                    "`hermes_memory_entries`, `hermes_agent_files`, `hermes_media_objects`) AND any registered "
+                    "shared Apache Iceberg institutional memory tables (e.g. `iceberg_loop_traces`). Use for "
+                    "joins between private memory and governed team traces, error-fix lookups, timelines, "
+                    "aggregations, JSONB inspection, or recursive lineage."
                 ),
                 "parameters": {
                     "type": "object",
