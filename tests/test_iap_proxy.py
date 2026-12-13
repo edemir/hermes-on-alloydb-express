@@ -208,7 +208,7 @@ class TestIAPProxyIntegration(unittest.IsolatedAsyncioTestCase):
 
         def fake_verifier(assertion: str | None) -> dict[str, Any]:
             if assertion == "valid-owner-jwt":
-                return {"email": "admin@demir.altostrat.com"}
+                return {"email": "owner@example.com"}
             raise IAPAuthError("invalid or unauthorized jwt")
 
         session_token = "ephemeral-boot-token-32chars-xyz"
@@ -219,7 +219,7 @@ class TestIAPProxyIntegration(unittest.IsolatedAsyncioTestCase):
                 upstream_host="127.0.0.1",
                 upstream_port=upstream_port,
                 session_token=session_token,
-                allowed_emails=frozenset({"admin@demir.altostrat.com"}),
+                allowed_emails=frozenset({"owner@example.com"}),
             ),
             verifier=fake_verifier,
         )
