@@ -206,7 +206,7 @@ class TestAlloyDBMemoryProvider(unittest.TestCase):
         self.assertEqual(len(registered), 2)
         self.assertIsNot(registered[0], registered[1])
         self.assertEqual(registered[0].name, "alloydb")
-        self.assertGreaterEqual(len(skills), 1)
+        self.assertEqual(skills, [])
 
     def test_is_available_does_no_network_io(self) -> None:
         pool = FakePool()

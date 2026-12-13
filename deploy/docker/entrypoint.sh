@@ -52,6 +52,12 @@ if [[ ! -f "${HERMES_HOME}/config.yaml" && -f "/opt/hermes-alloydb/default-confi
   cp /opt/hermes-alloydb/default-config.yaml "${HERMES_HOME}/config.yaml"
 fi
 
+# Install bundled alloydb-ledger-query skill natively into $HERMES_HOME/skills so skill_view resolves it cleanly.
+if [[ -f "/opt/hermes-alloydb/src/hermes_memory_alloydb/skills/maintenance/SKILL.md" ]]; then
+  mkdir -p "${HERMES_HOME}/skills/alloydb-ledger-query"
+  cp /opt/hermes-alloydb/src/hermes_memory_alloydb/skills/maintenance/SKILL.md "${HERMES_HOME}/skills/alloydb-ledger-query/SKILL.md"
+fi
+
 GATEWAY_PID=""
 PROXY_PID=""
 
