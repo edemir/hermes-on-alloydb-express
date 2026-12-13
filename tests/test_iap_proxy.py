@@ -15,7 +15,10 @@ from hermes_memory_alloydb.iap_proxy import (
     IAPJWTVerifier,
     IAPReverseProxy,
     ProxyConfig,
+    build_spa_session_script,
+    inject_spa_session_into_html_response,
     inject_ws_token,
+    is_html_document_request,
     parse_owner_emails,
     rewrite_request_headers,
 )
@@ -41,18 +44,46 @@ class TestIAPProxyHelpers(unittest.TestCase):
             "/api/ws?token=existing",
         )
 
+    def test_is_html_document_request_allows_non_document_sec_fetch_dest(self) -> None:
+        self.assertTrue(
+            is_html_document_request(
+                "GET",
+                "/",
+                [("Accept", "*/*"), ("Sec-Fetch-Dest", "empty")],
+            )
+        )
+        self.assertTrue(
+            is_html_document_request(
+                "GET",
+                "/sessions/123",
+                [("Accept", "text/html,application/xhtml+xml")],
+            )
+        )
+        self.assertFalse(is_html_document_request("GET", "/api/status", [("Accept", "text/html")]))
+        self.assertFalse(is_html_document_request("GET", "/assets/app.js", [("Accept", "text/html")]))
+        self.assertFalse(
+            is_html_document_request(
+                "GET",
+                "/",
+                [("Accept", "text/html"), ("Upgrade", "websocket")],
+            )
+        )
+
     def test_rewrite_request_headers_injects_session_token_and_rewrites_origin(self) -> None:
         rewritten = rewrite_request_headers(
             [
                 ("Host", "hermes.run.app"),
                 ("Origin", "https://hermes.run.app"),
                 ("Authorization", "Bearer attacker-token"),
+                ("Accept-Encoding", "gzip, br"),
+                ("If-None-Match", '"abc"'),
                 ("X-Goog-IAP-JWT-Assertion", "signed.jwt"),
             ],
             upstream_host="127.0.0.1",
             upstream_port=9120,
             session_token="boot-secret",
             is_websocket=False,
+            strip_accept_encoding=True,
         )
         hdrs = dict(rewritten)
         self.assertEqual(hdrs["Host"], "127.0.0.1:9120")
@@ -61,6 +92,29 @@ class TestIAPProxyHelpers(unittest.TestCase):
         self.assertEqual(hdrs["Authorization"], "Bearer boot-secret")
         self.assertEqual(hdrs["X-Hermes-Session-Token"], "boot-secret")
         self.assertEqual(hdrs["Connection"], "close")
+        self.assertNotIn("Accept-Encoding", hdrs)
+        self.assertNotIn("If-None-Match", hdrs)
+
+    def test_inject_spa_session_updates_csp_script_src_without_touching_script_src_attr(self) -> None:
+        script_tag, csp_hash = build_spa_session_script("tok-abc-123")
+        raw_head = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: text/html; charset=utf-8\r\n"
+            b"Content-Security-Policy: default-src 'none'; script-src 'self' 'sha256-existing'; script-src-attr 'none'\r\n"
+            b"ETag: \"v1\"\r\n"
+            b"Content-Length: 99\r\n"
+            b"\r\n"
+        )
+        raw_body = b"<!doctype html><html><head><title>Hermes</title></head><body>ok</body></html>"
+        rewritten = inject_spa_session_into_html_response(raw_head, raw_body, "tok-abc-123")
+        head_part, body_part = rewritten.split(b"\r\n\r\n", 1)
+        head_str = head_part.decode("latin-1")
+
+        self.assertIn(f"<head>{script_tag}<title>Hermes</title>".encode("utf-8"), body_part)
+        self.assertIn(f"script-src 'self' 'sha256-existing' {csp_hash}; script-src-attr 'none'", head_str)
+        self.assertIn(f"Content-Length: {len(body_part)}", head_str)
+        self.assertIn("Cache-Control: no-store", head_str)
+        self.assertNotIn("ETag:", head_str)
 
     def test_jwt_verifier_cache_honors_expiration(self) -> None:
         import hashlib
@@ -87,6 +141,8 @@ class TestIAPProxyIntegration(unittest.IsolatedAsyncioTestCase):
             try:
                 head = await reader.readuntil(b"\r\n\r\n")
                 captured.append(head)
+                first_line = head.split(b"\r\n", 1)[0].decode("latin-1")
+                path = first_line.split(" ")[1]
                 if b"Upgrade: websocket" in head:
                     writer.write(
                         b"HTTP/1.1 101 Switching Protocols\r\n"
@@ -97,10 +153,47 @@ class TestIAPProxyIntegration(unittest.IsolatedAsyncioTestCase):
                     frame = await reader.read(64)
                     writer.write(b"ECHO:" + frame)
                     await writer.drain()
+                elif path == "/":
+                    html = (
+                        b'<!doctype html><html><head><script>window.__HERMES_UI_SURFACE__="webapp";</script></head>'
+                        b"<body>hello-from-hermes</body></html>"
+                    )
+                    writer.write(
+                        (
+                            "HTTP/1.1 200 OK\r\n"
+                            "Content-Type: text/html; charset=utf-8\r\n"
+                            "Content-Security-Policy: default-src 'none'; script-src 'self' 'sha256-existing'; script-src-attr 'none'\r\n"
+                            f"Content-Length: {len(html)}\r\n"
+                            "Connection: close\r\n\r\n"
+                        ).encode("ascii")
+                        + html
+                    )
+                    await writer.drain()
+                elif path == "/chunked":
+                    part1 = b"<!doctype html><html><head>"
+                    part2 = b"</head><body>chunked-hermes</body></html>"
+                    writer.write(
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Content-Type: text/html; charset=utf-8\r\n"
+                        b"Transfer-Encoding: chunked\r\n"
+                        b"Connection: close\r\n\r\n"
+                        + f"{len(part1):x}\r\n".encode("ascii")
+                        + part1
+                        + b"\r\n"
+                        + f"{len(part2):x}\r\n".encode("ascii")
+                        + part2
+                        + b"\r\n0\r\n\r\n"
+                    )
+                    await writer.drain()
                 else:
                     body = b"hello-from-hermes"
                     writer.write(
-                        f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                        (
+                            "HTTP/1.1 200 OK\r\n"
+                            "Content-Type: text/plain; charset=utf-8\r\n"
+                            f"Content-Length: {len(body)}\r\n"
+                            "Connection: close\r\n\r\n"
+                        ).encode("ascii")
                         + body
                     )
                     await writer.drain()
@@ -118,13 +211,14 @@ class TestIAPProxyIntegration(unittest.IsolatedAsyncioTestCase):
                 return {"email": "admin@demir.altostrat.com"}
             raise IAPAuthError("invalid or unauthorized jwt")
 
+        session_token = "ephemeral-boot-token-32chars-xyz"
         proxy = IAPReverseProxy(
             ProxyConfig(
                 listen_host="127.0.0.1",
                 listen_port=0,
                 upstream_host="127.0.0.1",
                 upstream_port=upstream_port,
-                session_token="ephemeral-boot-token-32chars-xyz",
+                session_token=session_token,
                 allowed_emails=frozenset({"admin@demir.altostrat.com"}),
             ),
             verifier=fake_verifier,
@@ -137,7 +231,6 @@ class TestIAPProxyIntegration(unittest.IsolatedAsyncioTestCase):
             w.write(req_bytes)
             await w.drain()
             if extra_send:
-                # Wait briefly for 101 then send frame
                 resp_head = await r.readuntil(b"\r\n\r\n")
                 w.write(extra_send)
                 await w.drain()
@@ -167,29 +260,53 @@ class TestIAPProxyIntegration(unittest.IsolatedAsyncioTestCase):
             )
             self.assertIn(b"403 Forbidden", bad_jwt)
 
-            # 4. Valid IAP JWT on HTML document GET / without boot cookie -> returns SPA sessionStorage handoff
-            handoff_resp = await raw_exchange(
+            # 4. Single-request GET / -> directly injects sessionStorage script + SHA-256 CSP hash (zero cookies/reload)
+            expected_script, expected_hash = build_spa_session_script(session_token)
+            doc_resp = await raw_exchange(
                 b"GET / HTTP/1.1\r\n"
+                b"Host: hermes.run.app\r\n"
+                b"Accept: text/html\r\n"
+                b"Accept-Encoding: gzip, br\r\n"
+                b"Sec-Fetch-Dest: empty\r\n"
+                b"X-Goog-IAP-JWT-Assertion: valid-owner-jwt\r\n\r\n"
+            )
+            doc_head, doc_body = doc_resp.split(b"\r\n\r\n", 1)
+            self.assertIn(b"200 OK", doc_head)
+            self.assertIn(b"hello-from-hermes", doc_body)
+            self.assertIn(f"<head>{expected_script}".encode("utf-8"), doc_body)
+            self.assertIn(
+                f"script-src 'self' 'sha256-existing' {expected_hash}; script-src-attr 'none'".encode("ascii"),
+                doc_head,
+            )
+            self.assertIn(f"Content-Length: {len(doc_body)}".encode("ascii"), doc_head)
+            self.assertIn(b"Cache-Control: no-store", doc_head)
+            self.assertNotIn(b"Set-Cookie:", doc_head)
+            self.assertNotIn(b"Accept-Encoding", captured[-1])
+
+            # 4b. Chunked HTML response is decoded, injected, and emitted with exact Content-Length
+            chunked_resp = await raw_exchange(
+                b"GET /chunked HTTP/1.1\r\n"
                 b"Host: hermes.run.app\r\n"
                 b"Accept: text/html\r\n"
                 b"X-Goog-IAP-JWT-Assertion: valid-owner-jwt\r\n\r\n"
             )
-            self.assertIn(b"200 OK", handoff_resp)
-            self.assertIn(b"hermes.webapp.session.v1:", handoff_resp)
-            self.assertIn(b"ephemeral-boot-token-32chars-xyz", handoff_resp)
-            self.assertIn(f"Set-Cookie: hermes_iap_boot={proxy.boot_nonce};".encode("ascii"), handoff_resp)
+            chunked_head, chunked_body = chunked_resp.split(b"\r\n\r\n", 1)
+            self.assertIn(b"200 OK", chunked_head)
+            self.assertIn(b"chunked-hermes", chunked_body)
+            self.assertIn(expected_script.encode("utf-8"), chunked_body)
+            self.assertIn(f"Content-Length: {len(chunked_body)}".encode("ascii"), chunked_head)
+            self.assertNotIn(b"Transfer-Encoding:", chunked_head)
 
-            # 4b. Reload GET / with matching boot cookie -> forwards to upstream & clears one-shot cookie
-            reloaded_resp = await raw_exchange(
-                b"GET / HTTP/1.1\r\n"
+            # 4c. Non-HTML response on candidate GET path passes through unmodified
+            raw_resp = await raw_exchange(
+                b"GET /plain HTTP/1.1\r\n"
                 b"Host: hermes.run.app\r\n"
                 b"Accept: text/html\r\n"
-                + f"Cookie: hermes_iap_boot={proxy.boot_nonce}\r\n".encode("ascii")
-                + b"X-Goog-IAP-JWT-Assertion: valid-owner-jwt\r\n\r\n"
+                b"X-Goog-IAP-JWT-Assertion: valid-owner-jwt\r\n\r\n"
             )
-            self.assertIn(b"200 OK", reloaded_resp)
-            self.assertIn(b"hello-from-hermes", reloaded_resp)
-            self.assertIn(b"Set-Cookie: hermes_iap_boot=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0", reloaded_resp)
+            self.assertIn(b"200 OK", raw_resp)
+            self.assertTrue(raw_resp.endswith(b"hello-from-hermes"))
+            self.assertNotIn(b"hermes.webapp.session.v1:", raw_resp)
 
             # 5. Valid IAP JWT on /api/status -> forwarded directly with Bearer session token & rewritten Origin
             ok_resp = await raw_exchange(

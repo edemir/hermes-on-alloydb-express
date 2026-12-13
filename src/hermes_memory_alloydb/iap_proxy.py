@@ -6,32 +6,32 @@ ES256-signed `X-Goog-IAP-JWT-Assertion` header against Google's IAP JWK set +
 Hermes Webapp listening strictly on loopback `127.0.0.1:${HERMES_INTERNAL_PORT:-9120}`
 using the per-boot 43-character token written to `$HERMES_HOME/webapp/session-token`.
 
-Loopback Webapp SPA SSO Handoff:
+Loopback Webapp SPA SSO Injection:
   Hermes's Webapp React SPA (`browser-launch-session.ts`) reads its loopback
   session token from `sessionStorage["hermes.webapp.session.v1:[origin, basePath]"]`
-  before calling `/api/*`. On an IAP-verified HTML document navigation without a
-  one-shot `hermes_iap_boot=<boot_nonce>` cookie, this proxy serves a tiny,
-  uncached CSP-nonce'd handoff page (matching Hermes's own `/webapp/launch`)
-  that writes the token into `sessionStorage`, sets the one-shot boot cookie,
-  and reloads cleanly—then clears the cookie on the reloaded document so new
-  tabs and post-scale-to-zero restarts all sign in seamlessly with zero second
-  password prompt.
+  before calling `/api/*`. On every IAP-verified `200 text/html` document
+  response, this proxy injects a single synchronous `<script>` right after
+  `<head>` that writes the current boot's token into `sessionStorage`, appends
+  that script's exact `'sha256-...'` digest to Hermes's `Content-Security-Policy`
+  `script-src` directive, and sets `Cache-Control: no-store`. Zero cookies, zero
+  extra reload round-trips, and zero `"Sign in to Hermes"` races across new tabs
+  or scale-to-zero restarts.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import logging
 import os
-import secrets
+import re
 import signal
 import sys
 import threading
 import time
 from dataclasses import dataclass
-from http.cookies import SimpleCookie
 from typing import Any, Callable
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -40,9 +40,13 @@ logger = logging.getLogger(__name__)
 IAP_JWKS_URL = "https://www.gstatic.com/iap/verify/public_key-jwk"
 IAP_ISSUER = "https://cloud.google.com/iap"
 HEALTH_PATH = "/_iap_proxy/alive"
-BOOT_COOKIE_NAME = "hermes_iap_boot"
 MAX_HEADER_BYTES = 65_536
+MAX_HTML_INJECT_BYTES = 512 * 1024
 STREAM_CHUNK_BYTES = 65_536
+
+_HEAD_OPEN_RE = re.compile(rb"<head(?:\s[^>]*)?>", re.IGNORECASE)
+_HEAD_CLOSE_RE = re.compile(rb"</head\s*>", re.IGNORECASE)
+_CSP_SCRIPT_SRC_RE = re.compile(r"(?i)(?<![a-z0-9-])(script-src(?:-elem)?)(?![a-z0-9-])([^;]*)")
 
 _NON_DOCUMENT_PREFIXES = (
     "/api/",
@@ -213,7 +217,7 @@ def inject_ws_token(target: str, session_token: str) -> str:
 
 
 def is_html_document_request(method: str, path: str, headers: list[tuple[str, str]]) -> bool:
-    """Return True when this request is a browser HTML navigation eligible for SPA SSO handoff."""
+    """Return True when this request may receive Hermes's HTML document for SPA session injection."""
     if method != "GET":
         return False
     if path in _NON_DOCUMENT_EXACT or any(path.startswith(p) for p in _NON_DOCUMENT_PREFIXES):
@@ -221,55 +225,94 @@ def is_html_document_request(method: str, path: str, headers: list[tuple[str, st
     hdr_map = {k.lower(): v for k, v in headers}
     if hdr_map.get("upgrade", "").strip().lower() == "websocket":
         return False
-    sec_dest = hdr_map.get("sec-fetch-dest", "").strip().lower()
-    if sec_dest and sec_dest != "document":
-        return False
     accept = hdr_map.get("accept", "").lower()
     return "text/html" in accept or path == "/"
 
 
-def extract_cookie_value(headers: list[tuple[str, str]], cookie_name: str) -> str | None:
-    """Read a cookie value across one or more `Cookie:` request headers."""
-    for name, value in headers:
-        if name.lower() != "cookie":
-            continue
-        jar = SimpleCookie()
-        try:
-            jar.load(value)
-        except Exception:
-            continue
-        if cookie_name in jar:
-            return jar[cookie_name].value
-    return None
-
-
-def build_spa_handoff_response(session_token: str, boot_nonce: str, *, base_path: str = "") -> bytes:
-    """Build an uncached CSP-nonce'd HTML page that seeds Hermes SPA `sessionStorage` and reloads."""
-    script_nonce = secrets.token_urlsafe(16)
+def build_spa_session_script(session_token: str, *, base_path: str = "") -> tuple[str, str]:
+    """Build a synchronous inline <script> seeding Hermes `sessionStorage` and its CSP SHA-256 hash."""
     token_js = json.dumps(session_token).replace("</", "<\\/")
     base_js = json.dumps(base_path).replace("</", "<\\/")
-    script = (
-        f"try{{sessionStorage.setItem(`hermes.webapp.session.v1:${{JSON.stringify([location.origin,{base_js}])}}`,{token_js});}}"
-        f"catch(e){{document.getElementById('status').textContent='Allow browser site storage for this address, then reload.';throw e;}}"
-        f"location.replace(location.href);"
+    script_body = (
+        f"try{{sessionStorage.setItem("
+        f"`hermes.webapp.session.v1:${{JSON.stringify([location.origin,{base_js}])}}`,"
+        f"{token_js});}}catch(e){{}}"
     )
-    body = (
-        '<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer">'
-        '<title>Signing in to Hermes</title>'
-        '<p id="status" style="font-family:system-ui,sans-serif;padding:2rem;color:#888">Signing in via Google IAP…</p>'
-        f'<script nonce="{script_nonce}">{script}</script>'
-    ).encode("utf-8")
-    return (
-        f"HTTP/1.1 200 OK\r\n"
-        f"Content-Type: text/html; charset=utf-8\r\n"
-        f"Content-Length: {len(body)}\r\n"
-        f"Cache-Control: no-store\r\n"
-        f"Referrer-Policy: no-referrer\r\n"
-        f"Content-Security-Policy: default-src 'none'; script-src 'nonce-{script_nonce}'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'\r\n"
-        f"Set-Cookie: {BOOT_COOKIE_NAME}={boot_nonce}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=30\r\n"
-        f"Connection: close\r\n"
-        f"\r\n"
-    ).encode("ascii") + body
+    digest = base64.b64encode(hashlib.sha256(script_body.encode("utf-8")).digest()).decode("ascii")
+    return f"<script>{script_body}</script>", f"'sha256-{digest}'"
+
+
+def _add_csp_script_hash(csp_value: str, csp_hash: str) -> str:
+    """Append `'sha256-...'` to CSP `script-src` (and `script-src-elem` if present) without weakening policy."""
+    matched = False
+
+    def _repl(match: re.Match[str]) -> str:
+        nonlocal matched
+        matched = True
+        directive = match.group(1)
+        sources = match.group(2)
+        if csp_hash in sources:
+            return match.group(0)
+        return f"{directive}{sources} {csp_hash}"
+
+    updated = _CSP_SCRIPT_SRC_RE.sub(_repl, csp_value)
+    if matched:
+        return updated
+
+    default_match = re.search(r"(?i)(?<![a-z0-9-])default-src(?![a-z0-9-])([^;]*)", csp_value)
+    if default_match:
+        default_sources = default_match.group(1).strip()
+        if default_sources and default_sources.lower() != "'none'":
+            new_dir = f"script-src {default_sources} {csp_hash}"
+        else:
+            new_dir = f"script-src {csp_hash}"
+        trimmed = csp_value.rstrip()
+        sep = " " if trimmed.endswith(";") else "; "
+        return f"{trimmed}{sep}{new_dir}"
+    return csp_value
+
+
+def inject_spa_session_into_html_response(
+    head_bytes: bytes,
+    body_bytes: bytes,
+    session_token: str,
+    *,
+    base_path: str = "",
+) -> bytes:
+    """Inject synchronous `sessionStorage` bootstrap script into a `200 text/html` HTTP response."""
+    script_tag, csp_hash = build_spa_session_script(session_token, base_path=base_path)
+    script_bytes = script_tag.encode("utf-8")
+
+    head_open = _HEAD_OPEN_RE.search(body_bytes)
+    if head_open is not None:
+        new_body = body_bytes[: head_open.end()] + script_bytes + body_bytes[head_open.end() :]
+    else:
+        head_close = _HEAD_CLOSE_RE.search(body_bytes)
+        if head_close is not None:
+            new_body = body_bytes[: head_close.start()] + script_bytes + body_bytes[head_close.start() :]
+        else:
+            new_body = script_bytes + body_bytes
+
+    head_text = head_bytes[:-4].decode("latin-1")
+    lines = head_text.split("\r\n")
+    out_lines = [lines[0]]
+    skip_headers = {"content-length", "transfer-encoding", "etag", "content-md5", "cache-control"}
+    for line in lines[1:]:
+        if ":" not in line:
+            continue
+        name, value = line.split(":", 1)
+        low = name.strip().lower()
+        if low in skip_headers:
+            continue
+        if low == "content-security-policy":
+            updated_csp = _add_csp_script_hash(value.strip(), csp_hash)
+            out_lines.append(f"{name.strip()}: {updated_csp}")
+            continue
+        out_lines.append(line)
+
+    out_lines.append(f"Content-Length: {len(new_body)}")
+    out_lines.append("Cache-Control: no-store")
+    return ("\r\n".join(out_lines) + "\r\n\r\n").encode("latin-1") + new_body
 
 
 def rewrite_request_headers(
@@ -279,6 +322,7 @@ def rewrite_request_headers(
     upstream_port: int,
     session_token: str,
     is_websocket: bool,
+    strip_accept_encoding: bool = False,
 ) -> list[tuple[str, str]]:
     """Sanitize client headers and inject Hermes session-token auth for loopback upstream."""
     upstream_authority = f"{upstream_host}:{upstream_port}"
@@ -294,6 +338,9 @@ def rewrite_request_headers(
     }
     if not is_websocket:
         skip_lower.update({"connection", "keep-alive"})
+    if strip_accept_encoding:
+        # Ensure loopback upstream returns a fresh, uncompressed 200 HTML body for inline injection.
+        skip_lower.update({"accept-encoding", "if-none-match", "if-modified-since"})
 
     for name, value in raw_headers:
         low = name.lower()
@@ -388,11 +435,43 @@ async def _pipe_stream(src: asyncio.StreamReader, dst: asyncio.StreamWriter) -> 
             pass
 
 
-async def _pipe_response_clearing_cookie(
+async def _read_chunked_body(
+    reader: asyncio.StreamReader,
+    max_bytes: int,
+) -> tuple[bytes | None, bytes]:
+    """Decode an HTTP/1.1 chunked response body up to `max_bytes`, keeping raw bytes for fallback."""
+    decoded = bytearray()
+    raw = bytearray()
+    try:
+        while True:
+            size_line = await reader.readline()
+            if not size_line:
+                return None, bytes(raw)
+            raw.extend(size_line)
+            size_str = size_line.split(b";", 1)[0].strip()
+            chunk_size = int(size_str, 16)
+            if chunk_size == 0:
+                while True:
+                    trailer = await reader.readline()
+                    raw.extend(trailer)
+                    if trailer in (b"\r\n", b"\n", b""):
+                        break
+                return bytes(decoded), bytes(raw)
+            if len(decoded) + chunk_size > max_bytes:
+                return None, bytes(raw)
+            chunk_with_crlf = await reader.readexactly(chunk_size + 2)
+            raw.extend(chunk_with_crlf)
+            decoded.extend(chunk_with_crlf[:chunk_size])
+    except (asyncio.IncompleteReadError, ValueError):
+        return None, bytes(raw)
+
+
+async def _pipe_response_injecting_spa(
     upstream_reader: asyncio.StreamReader,
     client_writer: asyncio.StreamWriter,
+    session_token: str,
 ) -> None:
-    """Inject a clearing Set-Cookie for BOOT_COOKIE_NAME into the upstream HTTP response."""
+    """Inject Hermes SPA `sessionStorage` bootstrap into `200 text/html` responses; stream all others raw."""
     try:
         head = await upstream_reader.readuntil(b"\r\n\r\n")
     except asyncio.IncompleteReadError as exc:
@@ -401,12 +480,73 @@ async def _pipe_response_clearing_cookie(
             await client_writer.drain()
         return
 
-    clear_hdr = (
-        f"Set-Cookie: {BOOT_COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0\r\n"
-    ).encode("ascii")
-    client_writer.write(head[:-2] + clear_hdr + b"\r\n")
+    head_text = head[:-4].decode("latin-1")
+    lines = head_text.split("\r\n")
+    status_parts = lines[0].split(" ", 2) if lines else []
+    status_code = status_parts[1] if len(status_parts) >= 2 else ""
+
+    hdr_map: dict[str, str] = {}
+    for line in lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            hdr_map[k.strip().lower()] = v.strip()
+
+    content_type = hdr_map.get("content-type", "").lower()
+    content_encoding = hdr_map.get("content-encoding", "").strip().lower()
+    transfer_encoding = hdr_map.get("transfer-encoding", "").lower()
+    cl_raw = hdr_map.get("content-length")
+
+    eligible = (
+        status_code == "200"
+        and "text/html" in content_type
+        and content_encoding in ("", "identity")
+    )
+    if not eligible:
+        client_writer.write(head)
+        await client_writer.drain()
+        await _pipe_stream(upstream_reader, client_writer)
+        return
+
+    body_bytes: bytes | None = None
+    if "chunked" in transfer_encoding:
+        decoded, raw_buf = await _read_chunked_body(upstream_reader, MAX_HTML_INJECT_BYTES)
+        if decoded is None:
+            client_writer.write(head + raw_buf)
+            await client_writer.drain()
+            await _pipe_stream(upstream_reader, client_writer)
+            return
+        body_bytes = decoded
+    elif cl_raw is not None:
+        try:
+            cl = int(cl_raw)
+        except ValueError:
+            cl = -1
+        if cl < 0 or cl > MAX_HTML_INJECT_BYTES:
+            client_writer.write(head)
+            await client_writer.drain()
+            await _pipe_stream(upstream_reader, client_writer)
+            return
+        try:
+            body_bytes = await upstream_reader.readexactly(cl)
+        except asyncio.IncompleteReadError as exc:
+            body_bytes = exc.partial
+    else:
+        buf = bytearray()
+        while len(buf) <= MAX_HTML_INJECT_BYTES:
+            chunk = await upstream_reader.read(STREAM_CHUNK_BYTES)
+            if not chunk:
+                break
+            buf.extend(chunk)
+        if len(buf) > MAX_HTML_INJECT_BYTES:
+            client_writer.write(head + bytes(buf))
+            await client_writer.drain()
+            await _pipe_stream(upstream_reader, client_writer)
+            return
+        body_bytes = bytes(buf)
+
+    rewritten = inject_spa_session_into_html_response(head, body_bytes, session_token)
+    client_writer.write(rewritten)
     await client_writer.drain()
-    await _pipe_stream(upstream_reader, client_writer)
 
 
 async def _forward_request_body(
@@ -459,10 +599,8 @@ class IAPReverseProxy:
         config: ProxyConfig,
         *,
         verifier: Callable[[str | None], dict[str, Any]] | None = None,
-        boot_nonce: str | None = None,
     ) -> None:
         self._config = config
-        self._boot_nonce = boot_nonce or secrets.token_urlsafe(16)
         self._jwt_verifier: IAPJWTVerifier | None = None
         if verifier is not None:
             self._verify_fn = verifier
@@ -474,10 +612,6 @@ class IAPReverseProxy:
             self._verify_fn = self._jwt_verifier.verify
         self._server: asyncio.AbstractServer | None = None
         self._warm_task: asyncio.Task[Any] | None = None
-
-    @property
-    def boot_nonce(self) -> str:
-        return self._boot_nonce
 
     async def start(self) -> asyncio.AbstractServer:
         self._server = await asyncio.start_server(
@@ -547,21 +681,14 @@ class IAPReverseProxy:
                 await client_writer.drain()
                 return
 
-            # Seed Hermes Webapp SPA's `sessionStorage` credential on first document load per tab.
-            clear_boot_cookie = False
-            if self._config.enable_spa_handoff and is_html_document_request(method, path_only, headers):
-                cookie_val = extract_cookie_value(headers, BOOT_COOKIE_NAME)
-                if cookie_val != self._boot_nonce:
-                    client_writer.write(
-                        build_spa_handoff_response(self._config.session_token, self._boot_nonce)
-                    )
-                    await client_writer.drain()
-                    return
-                clear_boot_cookie = True
-
             is_ws = any(
                 k.lower() == "upgrade" and v.strip().lower() == "websocket"
                 for k, v in headers
+            )
+            inject_spa_html = (
+                not is_ws
+                and self._config.enable_spa_handoff
+                and is_html_document_request(method, path_only, headers)
             )
             upstream_target = inject_ws_token(target, self._config.session_token) if is_ws else target
             upstream_headers = rewrite_request_headers(
@@ -570,6 +697,7 @@ class IAPReverseProxy:
                 upstream_port=self._config.upstream_port,
                 session_token=self._config.session_token,
                 is_websocket=is_ws,
+                strip_accept_encoding=inject_spa_html,
             )
 
             try:
@@ -597,8 +725,12 @@ class IAPReverseProxy:
                 )
             else:
                 await _forward_request_body(client_reader, upstream_writer, headers)
-                if clear_boot_cookie:
-                    await _pipe_response_clearing_cookie(upstream_reader, client_writer)
+                if inject_spa_html:
+                    await _pipe_response_injecting_spa(
+                        upstream_reader,
+                        client_writer,
+                        self._config.session_token,
+                    )
                 else:
                     await _pipe_stream(upstream_reader, client_writer)
         except Exception as exc:
